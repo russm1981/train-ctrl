@@ -30,21 +30,26 @@ modules around it and running it, either in simulation or live.
 Open it from the Pi at `http://<pi-address>/`. You can also open `web/index.html`
 from any static web server to use it as a simulator only.
 
-* **Track.** Build with LEGO straights, R40 curves, left and right switches, and
-  third-party wide curves (R56 to R120), half and quarter straights and a crossing.
-  Pieces snap at the yellow connector and loops close by themselves. Keys: **F** flip,
-  **T** turn around, **R** rotate group, **Del** delete; drag a piece to move its group.
-  The parts list links to BrickLink.
-  The switch geometry is the real one: two reversed R40 arcs, so a switch plus an R40
-  return curve gives the standard 16-stud track spacing.
-* **Modules.** Place each module beside the track and give it its accessories:
-  sensor pairs (direction, speed, length) or single sensors, an NFC reader on a site,
-  servos linked to points, and 2- or 3-light signals on either chain. Cable runs show
-  as dashed lines and turn red over 50 cm. The app warns when you exceed what the
-  board has (4 IR inputs, 1 NFC, 2 servos without a PCA9685, 16 pixels a chain).
-  Type the module's MAC and **Save**, and the Pi names it on MQTT. **Send settings to
-  module** configures the real board to match what you placed.
-* **Stations and crossings** (Track tab). Platforms go beside the track. Give each a station name, a length and a stop time; trains on Auto call there with their front near the far end. Level crossings go on the track. Link a module servo to a crossing for its barriers and add its lights (2 pixels) to a signal chain; it closes when a train is within about 55 cm or a section next to it is occupied.
+* **Track.** Build from the palette:
+  * **Pieces:** LEGO (straight, R40 curves, switches) first, then third party (half and quarter straights, wide curves R56–R120, the 90° crossing).
+  * **Snapping:** pieces snap at the yellow connector and loops close by themselves.
+  * **Overlaps are refused:** a piece that would overlap other track isn't placed, and the pieces in the way flash red. Real track can only meet at its ends, or cross at a crossing piece.
+  * **Keys:** **F** flip, **T** turn around, **R** rotate group, **Del** delete. Drag a piece to move its group.
+  * **Parts list:** links to BrickLink.
+  * **Switch geometry** is LEGO's real one, so a switch plus an R40 return curve gives the standard 16-stud spacing.
+* **Stations and level crossings.**
+  * **Platforms:** a platform piece is one track piece long. Drag it beside a straight or curve (the spots where it fits light up green), and keep adding pieces until the platform is long enough. Click a platform on the plan to name its station, set how long trains stop, or delete it.
+  * **Level crossings:** a level crossing is a track piece. Like every switch, it shows an empty circle where a servo can go.
+* **Modules.** Add one and give it a name, then drag its parts onto the plan from the list:
+  * **Parts:** up to 3 detectors, 1 NFC reader, 2 signal strings of up to 5 signals each, and 2 servos.
+  * **Signals:** start as 3-light and stand on the side you drop them, facing trains that keep them on their left. Click one to make it face both ways, switch it to 2-light or move it to the other string.
+  * **Detector with each signal:** every signal gets a detector just past it, added automatically, because that's how the controller knows a train has passed it.
+  * **Detector pairs:** two detectors close together become a pair, which measures direction and speed.
+  * **NFC:** the NFC reader drops onto one of the module's detectors.
+  * **Servos:** drop into the circle on a set of points or a level crossing. A crossing's lights go on that module's signal string.
+  * **Cables:** cable runs are drawn as dashed lines and turn red over 50 cm.
+  * **Checks:** the panel lists anything that won't work, such as a signal with no detector past it.
+  * **Linking a real module:** with the Pi running, press the BOOT button on the Feather and pick which module on the plan it is. From then on the module gets the settings that match the plan whenever it connects, and whenever you save. It only restarts if something actually changed.
 * **Trains** (Trains tab). Add each train and choose a simplified icon: steam, diesel, electric, high-speed, shunter or tram, with coaches, wagons, containers or tanks and a colour. **Read tag** pairs its NFC tag: run the loco over any reader. **Find hubs** pairs its Powered Up hub: switch the hub on and press its green button. Choose motor port A or B, whether the motor runs backwards, and whether it calls at stations.
 * **Driving.** Each train is on **Auto** or **Manual**.
   * **Auto:** the controller drives it from signal to signal, slowing for amber, stopping for red and calling at stations. It reverses at buffer stops.

@@ -86,11 +86,11 @@ section > .wrap > p{max-width:44em;color:var(--muted);margin:0 0 22px}
     <h2>Five steps from parts to a running layout</h2>
     <p>Do them in this order. The first needs nothing but this browser.</p>
     <div class="steps">
-      <div class="card"><span class="n">1</span><h3>Design in the simulator</h3><p>Build your track from LEGO pieces, add stations and level crossings, place modules with their sensors, servos and signals, add trains and watch them run. Export the layout to load on the Pi later.</p></div>
+      <div class="card"><span class="n">1</span><h3>Design in the simulator</h3><p>Build your track from LEGO pieces, add platforms and level crossings, give each module its detectors, signals and servos, add trains and watch them run. Export the layout to load on the Pi later.</p></div>
       <div class="card"><span class="n">2</span><h3>Flash the boards</h3><p>Plug each Feather module and the XIAO bridge into this computer and press its button below. Chrome or Edge on a desktop.</p></div>
       <div class="card"><span class="n">3</span><h3>Prepare the Pi</h3><p>Raspberry Pi OS Lite, serial port on, bridge wired to the header.</p></div>
       <div class="card"><span class="n">4</span><h3>Install and configure</h3><p>One command installs everything. Paste in the config this page generates for your Wi-Fi.</p></div>
-      <div class="card"><span class="n">5</span><h3>Pair and run</h3><p>Switch modules on and give each its address, add your trains and pair their NFC tags and hubs, place them on the plan and release the signals.</p></div>
+      <div class="card"><span class="n">5</span><h3>Pair and run</h3><p>Press each module's BOOT button and pick it on the plan, add your trains and pair their NFC tags and hubs, place them on the plan and release the signals.</p></div>
     </div>
   </div>
 </section>
@@ -228,10 +228,9 @@ cd train-ctrl &amp;&amp; sudo sh pi/install.sh</code></pre></div></li>
     <h2>Pair the modules and run the layout</h2>
     <div class="two">
       <ol class="do run">
-        <li>Switch a module on. It pairs with the bridge by itself and appears on the Pi as a 12-character address, for example <code>a1b2c3d4e5f6</code>.</li>
-        <li>On the Pi's <b>Modules</b> tab, load your layout (<b>File → Import</b>), pick the module and type that address into <b>Hardware</b>. Press <b>Save</b>; the Pi now calls it by its name.</li>
-        <li>Press <b>Send settings to module</b>. It reboots with the right number of sensors, sites and signal pixels.</li>
-        <li>Press <b>Identify</b> to flash the board's LED and check you have the right one.</li>
+        <li>On the Pi, load your layout (<b>File → Import</b>) and open the <b>Run</b> tab in <b>Live layout</b>.</li>
+        <li>Switch a module on. It pairs with the bridge by itself. Press its <b>BOOT</b> button: its LED flashes and the Pi asks which module on the plan it is. Pick it.</li>
+        <li>That's all the setup a module needs. It gets the settings that match the plan straight away, and again whenever you change and save the plan.</li>
         <li>On <b>Trains</b>, add each train: pick its locomotive icon, carriages and colour. Press <b>Read tag</b> and run the loco over any NFC reader. Press <b>Find hubs</b>, switch the train's hub on, press its green button, and pair it.</li>
         <li>On <b>Run</b>, choose <b>Live layout</b>. Every signal starts at red and trains are held. Press <b>Place on track</b> for each train and click where its front is, then <b>Release signals</b>. Set each train to <b>Auto</b> or drive it on <b>Manual</b>.</li>
       </ol>

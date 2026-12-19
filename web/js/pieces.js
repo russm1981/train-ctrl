@@ -59,36 +59,51 @@ const straight = (id, n, part, extra = {}) =>
   def(id, { name: `Straight ${n}`, group: 'Straights', len: n, part, conns: [[0, 0, 180], [n, 0, 0]],
     paths: [{ from: 0, to: 1, segs: [['L', n]] }], ...extra });
 
-straight('S16', 16, '53401', { bl: '53401' });
-straight('S8', 8, 'Half straight (BrickTracks / 4DBrix)', { third: true });
-straight('S4', 4, 'Quarter straight (BrickTracks)', { third: true });
+straight('S16', 16, '53401', { bl: '53401', cat: 'lego', label: 'Straight' });
+straight('S8', 8, 'Half straight (BrickTracks / 4DBrix)', { third: true, cat: 'straights', label: 'S8 half' });
+straight('S4', 4, 'Quarter straight (BrickTracks)', { third: true, cat: 'straights', label: 'S4 quarter' });
+// Level crossing: a straight with road plates either side and a barrier servo beside it.
+straight('LX', 16, 'Straight 53401 + road plates', { bl: '53401', cat: 'crossings', label: 'Level crossing', isLevelCrossing: true, servoSpot: [20, -12] });   // beside the barrier post
 
 const curve = (id, r, part, extra = {}) =>
   def(id, { name: `Curve R${r}`, group: 'Curves', r, part, conns: [[0, 0, 180]],
     paths: [{ from: 0, segs: [['A', r, 22.5]] }], ...extra });
 
-curve('C40', 40, '53400', { bl: '53400' });
-curve('C56', 56, 'R56 (BrickTracks)', { third: true });
-curve('C72', 72, 'R72 (BrickTracks)', { third: true });
-curve('C88', 88, 'R88 (BrickTracks)', { third: true });
-curve('C104', 104, 'R104 (BrickTracks)', { third: true });
-curve('C120', 120, 'R120 (BrickTracks)', { third: true });
+curve('C40', 40, '53400', { bl: '53400', cat: 'lego' });
+for (const r of [56, 72, 88, 104, 120]) curve(`C${r}`, r, `R${r} (BrickTracks)`, { third: true, cat: 'curves' });
 
 // LEGO switch 53404 (right) / 53407 (left, = mirrored).
 // Straight route 32 studs; diverging route is two reversed R40 arcs (36.87 deg out, 14.37 back),
 // ending at (32.69, 12.96) at 22.5 deg, so switch + R40 return curve gives 16-stud track spacing.
-def('SW', { name: 'Switch', group: 'Switches', part: '53404 (R) / 53407 (L)', bl: '53404', blL: '53407', isSwitch: true,
+def('SW', { name: 'Switch', group: 'Switches', part: '53404 (R) / 53407 (L)', bl: '53404', blL: '53407', isSwitch: true, cat: 'lego',
+  servoSpot: [10, -8],   // beside the points, on the side away from the diverging route
   conns: [[0, 0, 180], [32, 0, 0]],
   paths: [
     { from: 0, to: 1, segs: [['L', 32]] },
     { from: 0, segs: [['A', 40, 36.8699], ['A', 40, -14.3699]] },
   ] });
 
-def('X90', { name: 'Crossing 90°', group: 'Specials', part: '32087 (9V) / BrickTracks X', third: true, isCrossing: true,
+def('X90', { name: 'Crossing 90°', group: 'Specials', part: '32087 (9V) / BrickTracks X', third: true, isCrossing: true, cat: 'specials', label: 'Crossing 90°',
   conns: [[0, 0, 180], [16, 0, 0], [8, -8, 270], [8, 8, 90]],
   paths: [{ from: 0, to: 1, segs: [['L', 16]] }, { from: 2, to: 3, segs: [['L', 16]] }] });
 
 export const PIECES = lib;
+
+// Palette: LEGO first, then third-party pieces by kind.
+export const PALETTE = [
+  { title: 'LEGO', items: [['S16'], ['C40', true], ['C40', false], ['SW', true], ['SW', false]] },
+  { title: 'Stations and crossings', items: [['PLATFORM'], ['LX']] },
+  { title: 'Third party · straights', items: [['S8'], ['S4']] },
+  { title: 'Third party · wide curves', items: [56, 72, 88, 104, 120].flatMap((r) => [[`C${r}`, true], [`C${r}`, false]]) },
+  { title: 'Third party · specials', items: [['X90']] },
+];
+
+// World position of a piece's servo spot (switches and level crossings), or null.
+export function servoSpot(pc) {
+  const d = lib[pc.t];
+  if (!d.servoSpot) return null;
+  return toWorld(pc, d.servoSpot[0], d.servoSpot[1], 0);
+}
 
 export function bricklinkUrl(pieceId, mirrored) {
   const p = lib[pieceId];

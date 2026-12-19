@@ -2,7 +2,7 @@
 // drives points, and routes waiting trains. It only uses MQTT messages, so the same code
 // runs against the simulation and against real modules.
 import { PIECES } from './pieces.js';
-import { buildSections } from './layout.js';
+import { buildSections, platformGroups } from './layout.js';
 import { moduleHw, modId } from './hw.js';
 import { parse } from './bus.js';
 import { hubAddr, tagOf, trainLength } from './sim.js';
@@ -76,13 +76,15 @@ export class Controller {
       hw.xlights.forEach((x) => this.xlights.push({ mod: id, ...x }));
       hw.sites.forEach((s, si) => {
         const key = `${id}:${si}`;
-        this.sites.push({ key, mod: id, si, center: s.center, pair: s.pair, nfc: s.nfc, sensors: s.sensors, on: new Set(), src: null, dst: null });
+        this.sites.push({ key, mod: id, si, center: s.center, pair: s.pair, half: s.pair ? s.spacing / 2 : 0, nfc: s.nfc, sensors: s.sensors, on: new Set(), src: null, dst: null });
         s.sensors.forEach((i, w) => this.sensorMap.set(`${id}:${i}`, { key, which: s.pair ? w : null }));
       });
       hw.heads.forEach((h) => this.heads.push({ key: `${id}:${h.chain}:${h.offset}`, mod: id, chain: h.chain, offset: h.offset, head: h.head, aspect: 'R' }));
       (m.servos || []).forEach((sv, i) => {
         const link = { mod: id, i, invert: !!sv.invert };
-        if (sv.crossing) { if (!this.xingServos.has(sv.crossing)) this.xingServos.set(sv.crossing, []); this.xingServos.get(sv.crossing).push(link); }
+        const pc = this.track.piece(sv.piece);
+        if (!pc) return;
+        if (pc.t === 'LX') { const k = `lx${pc.id}`; if (!this.xingServos.has(k)) this.xingServos.set(k, []); this.xingServos.get(k).push(link); }
         else this.servoLinks.set(sv.piece, link);
       });
       this.mod(id).pixels = hw.chainPixels;
@@ -107,21 +109,24 @@ export class Controller {
     this.lastSent.clear();
 
     // stations: platforms indexed by the path their centre is on
-    // each platform has a stopping point for each direction: the head stops near the far end
+    // platforms: built from the platform pieces; each has a stopping point for each direction
+    this.platforms = new Map();
     this.platOn = new Map();
-    for (const pl of this.layout.platforms || []) {
-      for (const dir of [1, -1]) {
-        const r = this.track.route({ ...pl.at, dir }, Math.max(0, (pl.len || 96) / 2 - 6), () => 0);
-        const last = r.spans[r.spans.length - 1];
-        if (!last) continue;
-        const k = `${last.id}:${last.p}`;
+    const dwellOf = (name) => (this.layout.stations || []).find((s) => s.name === name)?.dwell ?? 8;
+    for (const g of platformGroups(this.track, this.layout.platformSegs || [])) {
+      const pl = { uid: g.uid, station: g.station, dwell: dwellOf(g.station), len: g.len };
+      this.platforms.set(pl.uid, pl);
+      for (const st of g.stops) {
+        const k = `${st.id}:${st.p}`;
         if (!this.platOn.has(k)) this.platOn.set(k, []);
-        this.platOn.get(k).push({ pl, s: last.s1, dir: last.dir });
+        this.platOn.get(k).push({ pl, s: st.s, dir: st.dir });
       }
     }
     // level crossings
     this.xings = new Map();
-    for (const x of this.layout.crossings || []) this.xings.set(x.uid, { cfg: x, closed: false, since: 0 });
+    for (const pc of this.layout.pieces) {
+      if (pc.t === 'LX') this.xings.set(`lx${pc.id}`, { cfg: { uid: `lx${pc.id}`, name: pc.name || '', at: { id: pc.id, p: 0, s: 8 } }, closed: false, since: 0 });
+    }
     // trains
     const old = this.trains || new Map();
     this.trains = new Map();
@@ -235,7 +240,7 @@ export class Controller {
 
   // Put a train's estimated head where the sensor says it is.
   sync(st, site, dir) {
-    const lead = site.pair ? 4 : 0;
+    const lead = site.half || 0;
     const s = site.center.s - dir * lead;
     const len = this.track.pathLen(site.center.id, site.center.p);
     st.pos = { id: site.center.id, p: site.center.p, s: Math.max(0, Math.min(len, s)), dir };
@@ -376,7 +381,7 @@ export class Controller {
       st.odo = (st.odo || 0) + st.v * dt;
       if (st.served && !st.dwellUntil && st.odo - (st.servedOdo || 0) > 160) st.served = null;   // a lap later it may call again
 
-      st.status = now < st.dwellUntil ? `at ${st.served && (this.layout.platforms || []).find((x) => x.uid === st.served)?.station || 'station'} · ${Math.ceil(st.dwellUntil - now)} s`
+      st.status = now < st.dwellUntil ? `at ${(st.served && this.platforms.get(st.served)?.station) || 'station'} · ${Math.ceil(st.dwellUntil - now)} s`
         : !addr ? 'no hub paired'
         : st.mode === 'manual' ? (p ? `manual · ${Math.round(p)}%` : (a.why === 'red signal' && st.throttle ? 'manual · held at red signal' : 'manual · stopped'))
         : p ? (a.limit < 1 ? 'caution' : 'running') : a.why ? `waiting: ${a.why}` : 'stopped';
@@ -516,7 +521,7 @@ export class Controller {
       evs.forEach((e) => { e.d = sp.d0 + Math.abs(e.s - sp.s0); });
       evs.sort((a, b) => a.d - b.d);
       for (const e of evs) {
-        if (e.d < 0.01) continue;
+        if (e.d < 0.01 && e.kind === 'sig') continue;   // a detector right at the post still counts
         if (e.kind === 'det') {
           crossed = true;
           const nb = this.sec.neighbours[e.site.key];

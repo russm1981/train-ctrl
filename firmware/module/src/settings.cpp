@@ -88,15 +88,26 @@ bool merge(JsonObjectConst set, bool &needReboot) {
   needReboot = false;
   for (JsonPairConst kv : set) {
     const char *k = kv.key().c_str();
-    if (!strcmp(k, "servo") || !strcmp(k, "chain")) {
-      // keyed by index: merge entry by entry
-      JsonObject dst = stored[k].is<JsonObject>() ? stored[k].as<JsonObject>() : stored[k].to<JsonObject>();
-      for (JsonPairConst e : kv.value().as<JsonObjectConst>()) dst[e.key()] = e.value();
-      if (!strcmp(k, "chain")) needReboot = true;
+    String before;
+    serializeJson(stored[k], before);
+    if (kv.value().is<JsonObjectConst>() && stored[k].is<JsonObject>()) {
+      // objects merge key by key, so sending {"ir":{"n":3}} keeps tuned thresholds
+      JsonObject dst = stored[k].as<JsonObject>();
+      for (JsonPairConst e : kv.value().as<JsonObjectConst>()) {
+        if (e.value().is<JsonObjectConst>() && dst[e.key()].is<JsonObject>()) {
+          JsonObject d2 = dst[e.key()].as<JsonObject>();
+          for (JsonPairConst e2 : e.value().as<JsonObjectConst>()) d2[e2.key()] = e2.value();
+        } else {
+          dst[e.key()] = e.value();
+        }
+      }
     } else {
       stored[k] = kv.value();
-      if (!strcmp(k, "radio") || !strcmp(k, "ir") || !strcmp(k, "nfc")) needReboot = true;
     }
+    String after;
+    serializeJson(stored[k], after);
+    // only a real change to these needs a restart (the host may resend the same settings often)
+    if (before != after && (!strcmp(k, "radio") || !strcmp(k, "ir") || !strcmp(k, "nfc") || !strcmp(k, "chain"))) needReboot = true;
   }
   String js;
   serializeJson(stored, js);

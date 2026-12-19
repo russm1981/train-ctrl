@@ -33,7 +33,7 @@ for (let i = 0; i < SECONDS * 20; i++) {
   world.step(0.05);
   v.forEach((vv, k) => { dist[k] += vv * 0.05; });
   if (i % 4 === 0) ctl.update();
-  if (world.crossings.get('x1')) xingClosed++;
+  if ([...world.crossings.values()].some(Boolean)) xingClosed++;
   await tick();
 }
 const bad = events.filter((e) => ['collision', 'spad', 'buffer'].includes(e.type));

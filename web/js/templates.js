@@ -33,8 +33,8 @@ export function simpleOval() {
   return layout;
 }
 
-// Oval with a passing loop on the top straight, two point modules, block signals and two trains.
-// Traffic runs clockwise. Sections: west junction, main platform, loop platform, east junction, far side.
+// Oval with a passing loop and a two-platform station on the top, a level crossing at the bottom,
+// three modules and two trains. Traffic runs clockwise.
 export function passingLoop() {
   const layout = emptyLayout();
   layout.name = 'Oval with passing loop';
@@ -42,50 +42,49 @@ export function passingLoop() {
   const p0 = start(tr);
   const top = chain(tr, tr.conns.get(`${p0.id}:1`), ['SWL', ...Array(8).fill('S16'), 'SWR<']);
   const swA = top[0], swB = top[9];
-  const rest = chain(tr, tr.conns.get(`${swB.id}:0`),
-    ['S16', ...Array(8).fill('C40R'), ...Array(14).fill('S16'), ...Array(8).fill('C40R')]);
+  const bottomItems = Array(14).fill('S16');
+  bottomItems[9] = 'LX';
+  const rest = chain(tr, tr.conns.get(`${swB.id}:0`), ['S16', ...Array(8).fill('C40R'), ...bottomItems, ...Array(8).fill('C40R')]);
   const siding = chain(tr, tr.conns.get(`${swA.id}:2`), ['C40R', ...Array(6).fill('S16'), 'C40R']);
   tr.rebuild();
-
   const bottom = rest.slice(9, 23), left = rest.slice(23);
+  const lx = bottom[9];
+  lx.name = 'Mill Lane';
   const pos = (pc, s, p = 0) => ({ id: pc.id, p, s });
-  const sig = (pc, s) => ({ at: pos(pc, s), dir: 1, lights: 3 });
+  const det = (id, pc, s) => ({ uid: id, at: pos(pc, s), auto: false });
+  const sig = (id, pc, s, d) => ({ uid: id, at: pos(pc, s), dir: 1, lights: 3, both: false, det: d });
 
   layout.modules = [
     {
       uid: 'm1', name: 'west-junction', mac: '', x: 32, y: -18,
-      sites: [
-        { center: pos(p0, 8), pair: false, nfc: true },
-        { center: pos(top[1], 8), pair: false },
-        { center: pos(siding[1], 8), pair: false },
-      ],
+      detectors: [det('d1', p0, 8), det('d2', top[1], 8), det('d3', siding[1], 8)],
+      nfc: 'd1',
+      strings: [[sig('s1', left[7], 12, 'd1')], []],
       servos: [{ piece: swA.id, invert: false }],
-      chains: [[sig(left[7], 12)], []],
     },
     {
       uid: 'm2', name: 'east-junction', mac: '', x: 176, y: -26,
-      sites: [
-        { center: pos(top[8], 8), pair: true },
-        { center: pos(siding[6], 8), pair: false },
-      ],
+      detectors: [det('d4', top[8], 4), det('d5', top[8], 12), det('d6', siding[6], 8)],
+      nfc: null,
+      strings: [[sig('s2', top[7], 14, 'd4'), sig('s3', siding[5], 14, 'd6')], []],
       servos: [{ piece: swB.id, invert: false }],
-      chains: [[sig(top[7], 14), sig(siding[5], 14)], []],
     },
     {
       uid: 'm3', name: 'far-side', mac: '', x: 122, y: 68,
-      sites: [{ center: pos(bottom[6], 8), pair: true, nfc: true }],
-      servos: [{ crossing: 'x1', at: pos(bottom[9], 8), invert: false }],
-      chains: [[{ ...sig(bottom[5], 14), both: true }], [{ xing: 'x1', at: pos(bottom[9], 8) }]],
+      detectors: [det('d7', bottom[6], 4), det('d8', bottom[6], 12)],
+      nfc: 'd7',
+      strings: [[sig('s4', bottom[5], 14, 'd7')], [{ uid: 'i1', xing: lx.id }]],
+      servos: [{ piece: lx.id, invert: false }],
     },
   ];
-  layout.platforms = [
-    { uid: 'p1', station: 'Westbrook', at: pos(top[4], 16), len: 96, side: 1, dwell: 8 },
-    { uid: 'p2', station: 'Westbrook', at: pos(siding[2], 16), len: 96, side: -1, dwell: 8 },
+  layout.platformSegs = [
+    ...top.slice(2, 7).map((pc) => ({ piece: pc.id, side: 1, station: 'Westbrook' })),
+    ...siding.slice(1, 6).map((pc) => ({ piece: pc.id, side: -1, station: 'Westbrook' })),
   ];
-  layout.crossings = [{ uid: 'x1', name: 'Mill Lane', at: pos(bottom[9], 8) }];
+  layout.stations = [{ name: 'Westbrook', dwell: 8 }];
   layout.trains = [
     { uid: 't1', tag: '04A1B2C3D4E580', name: 'Crocodile', type: 'electric', carType: 'wagon', colour: '#3c7a3a', cars: 3, speed: 36, at: pos(bottom[13], 14), dir: 1, hub: '', mode: 'auto', cruise: 75, stations: false, port: 'A' },
-    { uid: 't2', tag: '04F6E5D4C3B280', name: 'Horizon Express', type: 'highspeed', carType: 'coach', colour: '#c0392b', cars: 3, speed: 40, at: pos(top[6], 10), dir: 1, hub: '', mode: 'auto', cruise: 80, stations: true, port: 'A' },
+    { uid: 't2', tag: '04F6E5D4C3B280', name: 'Horizon Express', type: 'highspeed', carType: 'coach', colour: '#c0392b', cars: 3, speed: 40, at: pos(top[6], 6), dir: 1, hub: '', mode: 'auto', cruise: 80, stations: true, port: 'A' },
   ];
   return layout;
 }

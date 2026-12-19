@@ -49,6 +49,7 @@ Module → host (`<id>` = alias or MAC):
 | `train/module/<id>/site/<n>/tag` | NFC UID hex | no |
 | `train/module/<id>/servo/<n>/state` | final `pos` (0/1) or `us` | yes |
 | `train/module/<id>/cfg` | reply to a cfg command | no |
+| `train/module/<id>/btn` | the module's BOOT button was pressed (used to link it to the plan) | no |
 | `train/module/<id>/txfail` | a command was not acknowledged | no |
 | `train/bridge/status` | `online` / `offline` (last will) | yes |
 | `train/bridge/join` | MAC of a module asking to pair | no |

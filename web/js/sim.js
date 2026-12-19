@@ -22,7 +22,7 @@ export class SimWorld {
     this.switches = new Map();
     for (const pc of layout.pieces) if (PIECES[pc.t].isSwitch) this.switches.set(pc.id, pc.st || 0);
     this.states = (id) => this.switches.get(id) || 0;
-    this.crossings = new Map((layout.crossings || []).map((x) => [x.uid, 0]));   // 0 open, 1 barriers down
+    this.crossings = new Map(layout.pieces.filter((pc) => pc.t === 'LX').map((pc) => [`lx${pc.id}`, 0]));   // 0 open, 1 barriers down
     this.trains = [];
     this.modules = [];
     this.time = 0;
@@ -404,8 +404,9 @@ export class SimModule {
         b.flipped = true;
         this.servoPos[b.i] = b.pos;
         const link = this.mod.servos[b.i];
-        if (link?.crossing) this.world.crossings.set(link.crossing, b.pos ^ (link.invert ? 1 : 0));
-        else if (link) this.world.switches.set(link.piece, b.pos ^ (link.invert ? 1 : 0));
+        const pc = link && this.world.track.piece(link.piece);
+        if (pc?.t === 'LX') this.world.crossings.set(`lx${pc.id}`, b.pos ^ (link.invert ? 1 : 0));
+        else if (pc) this.world.switches.set(pc.id, b.pos ^ (link.invert ? 1 : 0));
       }
       if (t - b.start >= travel + 0.3) {
         this.pub('servo', { i: b.i, pos: b.pos, done: 1 });
@@ -436,7 +437,7 @@ export class SimModule {
       if (site.sensors.every((k) => !this.sens[k].occ)) {
         let msg = { site: siteIdx, dir: 0, v: 0, len: 0 };
         if (ps.got2 && ps.t2 > ps.t1) {
-          const v = 64 / (ps.t2 - ps.t1);
+          const v = (site.spacing || 8) * 8 / (ps.t2 - ps.t1);   // mm/s
           msg = { site: siteIdx, dir: ps.first === 0 ? 1 : -1, v: Math.round(v), len: Math.round(v * ((ps.firstClear || t) - ps.t1)) };
         }
         this.pub('pass', msg);

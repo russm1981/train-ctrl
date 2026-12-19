@@ -1,9 +1,10 @@
 // train-ctrl web app: track designer, module placement, run/simulate, system.
-import { PIECES, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff } from './pieces.js';
-import { Track, emptyLayout } from './layout.js';
+import { PIECES, PALETTE, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff } from './pieces.js';
+import { Track, emptyLayout, platformGroups, PLATFORM_OK } from './layout.js';
+import { migrate } from './migrate.js';
 import { View, el, drawPiece, pieceIcon, ptsAttr } from './view.js';
 import { TEMPLATES } from './templates.js';
-import { moduleHw, cableRuns, modId } from './hw.js';
+import { moduleHw, cableRuns, modId, LIMITS, usage, uid, checks, detectorAhead, stringHeads, itemHeads, SIGNAL_DET_OFFSET } from './hw.js';
 import { LocalBus, MqttBus, parse } from './bus.js';
 import { SimWorld, SimModule, trainLength, hubAddr, tagOf, CAR_LEN, CAR_GAP } from './sim.js';
 import { LOCO_TYPES, CAR_TYPES, trainIcon, locoIcon, newTrain, upgradeTrain } from './trains.js';
@@ -41,6 +42,17 @@ async function save() {
   store();
   S.dirty = false;
   $('#saveState').textContent = S.pi ? 'Saved to Pi' : 'Saved in this browser';
+  // linked modules get any changed settings straight away (they only restart if something changed)
+  if (S.live?.bus.connected) {
+    S.cfgSent ||= new Map();
+    for (const m of S.layout.modules) {
+      if (!m.mac) continue;
+      const cfg = moduleHw(S.track, m).cfg, js = JSON.stringify(cfg);
+      if (S.cfgSent.get(m.mac) === js) continue;
+      S.cfgSent.set(m.mac, js);
+      S.live.bus.publish(`train/module/${m.mac}/cmd/cfg`, cfg);
+    }
+  }
 }
 function changed() {
   S.dirty = true;
@@ -61,9 +73,11 @@ function undo() {
 
 function setLayout(layout, o = {}) {
   S.layout = layout;
-  S.layout.modules ||= []; S.layout.trains ||= []; S.layout.platforms ||= []; S.layout.crossings ||= [];
-  S.layout.trains.forEach(upgradeTrain);
+  S.layout.pieces ||= [];
   S.track = new Track(S.layout);
+  try { migrate(S.layout, S.track); } catch (err) { toast(`This layout could not be read: ${err.message}`, 'warn'); }
+  S.track.rebuild();
+  S.pop = null; S.flash = null;
   S.sel = { piece: null, conn: null, obj: null };
   S.modSel = S.layout.modules[0]?.uid || null;
   if (!o.keepUndo) S.undo = [];
@@ -92,82 +106,145 @@ function switchState(id) {
 function renderTrack() {
   const L = view.layers.track;
   L.replaceChildren();
+  const bad = S.tab === 'track' ? S.track.allClashes() : new Set();
+  const flash = S.flash && performance.now() < S.flash.until ? S.flash.ids : new Set();
   for (const pc of S.layout.pieces) {
     const def = PIECES[pc.t];
-    drawPiece(L, pc, { selected: S.tab === 'track' && S.sel.piece === pc.id, active: def.isSwitch ? switchState(pc.id) : null });
+    const g = drawPiece(L, pc, { selected: S.tab === 'track' && S.sel.piece === pc.id, active: def.isSwitch ? switchState(pc.id) : null });
+    if (bad.has(pc.id) || flash.has(pc.id)) g.classList.add('trk-clash');
   }
 }
 
-// Stations (platforms beside the track) and level crossings.
-function sceneryPath(at, len) {
-  // poses along the track either side of `at`, all headed in the +s direction of at's path
-  const half = len / 2;
-  const walk = (dir) => {
-    const out = [];
-    for (const sp of S.track.route({ ...at, dir }, half, () => 0).spans) {
-      const n = Math.max(1, Math.ceil(Math.abs(sp.s1 - sp.s0) / 2));
-      for (let i = 0; i <= n; i++) {
-        const q = pathPose(S.track.piece(sp.id), sp.p, sp.s0 + ((sp.s1 - sp.s0) * i) / n);
-        out.push({ ...q, h: q.h + (sp.dir === dir ? 0 : 180) });
+// Platforms (pieces beside the track), level-crossing road and barriers, servo spots.
+function offsetPtsSide(pts, d) {
+  return pts.map((p) => { const a = (p.h + 90) * Math.PI / 180; return { x: p.x + d * Math.cos(a), y: p.y + d * Math.sin(a), h: p.h }; });
+}
+
+const PLAT_IN = 5.2, PLAT_OUT = 11.6;      // platform edge and back, studs from the track centre
+
+function platformStrip(pieceId, side) {
+  const pc = S.track.piece(pieceId);
+  const pts = pathPoints(pc, 0, 2);
+  return { pts, edge: offsetPtsSide(pts, side * PLAT_IN), outer: offsetPtsSide(pts, side * PLAT_OUT), mid: offsetPtsSide(pts, side * 8.4) };
+}
+
+// Where a new platform piece may go: beside a straight or curve, clear of other track and platforms.
+function platformSpots() {
+  const taken = new Set(S.layout.platformSegs.map((s) => `${s.piece}:${s.side}`));
+  // platform pieces may meet end to end, so compare their inner points only
+  const inner = (pts) => pts.slice(1, -1);
+  const strips = S.layout.platformSegs.filter((s) => S.track.piece(s.piece)).map((s) => inner(platformStrip(s.piece, s.side).mid));
+  const spots = [];
+  for (const pc of S.layout.pieces) {
+    if (!PLATFORM_OK(pc.t)) continue;
+    for (const side of [1, -1]) {
+      if (taken.has(`${pc.id}:${side}`)) continue;
+      const st = platformStrip(pc.id, side);
+      let ok = true;
+      for (const other of S.layout.pieces) {
+        if (other.id === pc.id || !ok) continue;
+        const b = S.track.samples(other.id);
+        for (const q of st.mid) {
+          if (q.x < b.box.x0 - 8 || q.x > b.box.x1 + 8 || q.y < b.box.y0 - 8 || q.y > b.box.y1 + 8) continue;
+          if (b.pts.some((r) => Math.hypot(r.x - q.x, r.y - q.y) < 7.6)) { ok = false; break; }
+        }
       }
+      if (ok) for (const m of strips) if (m.some((r) => inner(st.mid).some((q) => Math.hypot(r.x - q.x, r.y - q.y) < 2))) { ok = false; break; }
+      if (ok) spots.push({ piece: pc.id, side, strip: st });
     }
-    return out;
-  };
-  return [...walk(-1).reverse(), ...walk(1)].filter((q, i, arr) => i === 0 || Math.hypot(q.x - arr[i - 1].x, q.y - arr[i - 1].y) > 0.05);
+  }
+  return spots;
+}
+
+function nearestSpot(spots, p, maxD = 14) {
+  let best = null;
+  for (const sp of spots) for (const q of sp.strip.mid) {
+    const d = Math.hypot(q.x - p.x, q.y - p.y);
+    if (d < maxD && (!best || d < best.d)) best = { ...sp, d };
+  }
+  return best;
+}
+
+function crossingClosed(pieceId) {
+  const uid = `lx${pieceId}`;
+  if (S.tab !== 'run') return false;
+  if (S.runMode === 'sim' && S.sim) return !!S.sim.world.crossings.get(uid);
+  return !!S.live?.ctl.xings.get(uid)?.closed;
+}
+
+function servoOwner(pieceId) {
+  for (const m of S.layout.modules) {
+    const i = (m.servos || []).findIndex((s) => s.piece === pieceId);
+    if (i >= 0) return { m, i };
+  }
+  return null;
 }
 
 function renderScenery() {
   const L = view.layers.scenery, X = view.layers.crossings;
   L.replaceChildren(); X.replaceChildren();
-  const selObj = S.tab === 'track' ? S.sel.obj : null;
-  for (const pl of S.layout.platforms) {
-    if (!S.track.piece(pl.at.id)) continue;
-    const pts = sceneryPath(pl.at, pl.len || 96);
-    const side = pl.side || 1;
-    const edge = offsetPtsSide(pts, side * 5.2), outer = offsetPtsSide(pts, side * 11.5);
-    const poly = [...edge, ...outer.slice().reverse()];
-    const sel = selObj?.uid === pl.uid;
-    el('polygon', { points: ptsAttr(poly), fill: '#d8d2c4', stroke: sel ? '#0055bf' : '#b9b2a2', 'stroke-width': sel ? 0.8 : 0.4 }, L);
-    el('polyline', { points: ptsAttr(offsetPtsSide(pts, side * 5.9)), fill: 'none', stroke: '#f2cd37', 'stroke-width': 0.6 }, L);
-    const mid = pts[Math.floor(pts.length / 2)];
-    const lbl = offsetPtsSide([mid], side * 8.4)[0];
-    const t = el('text', { x: lbl.x, y: lbl.y + 1.1, 'text-anchor': 'middle', 'font-size': 3.2, 'font-weight': 700, fill: '#4a4637' }, L);
-    t.textContent = pl.station || 'Platform';
+
+  // platforms, grouped so each platform gets one name label
+  const groups = platformGroups(S.track, S.layout.platformSegs);
+  const selPl = S.pop?.kind === 'platform' ? S.pop.group : null;
+  for (const g of groups) {
+    const sel = selPl === g.uid;
+    for (const seg of g.chain) {
+      const st = platformStrip(seg.piece, seg.side);
+      el('polygon', { points: ptsAttr([...st.edge, ...st.outer.slice().reverse()]), fill: '#d8d2c4', stroke: sel ? '#0055bf' : '#b9b2a2', 'stroke-width': sel ? 0.8 : 0.35, 'data-plat': g.uid }, L);
+      el('polyline', { points: ptsAttr(offsetPtsSide(st.pts, seg.side * 5.9)), fill: 'none', stroke: '#f2cd37', 'stroke-width': 0.6 }, L);
+    }
+    const mid = g.chain[Math.floor((g.chain.length - 1) / 2)];
+    const st = platformStrip(mid.piece, mid.side);
+    const q = g.chain.length % 2 ? st.mid[Math.floor(st.mid.length / 2)] : st.mid[st.mid.length - 1];
+    const t = el('text', { x: q.x, y: q.y + 1.1, 'text-anchor': 'middle', 'font-size': 3.2, 'font-weight': 700, fill: '#4a4637' }, L);
+    t.textContent = g.station || 'Platform';
   }
-  for (const x of S.layout.crossings) {
-    if (!S.track.piece(x.at.id)) continue;
-    const q = S.track.pose(x.at), sel = selObj?.uid === x.uid;
+
+  // spots a platform piece can go, while placing one
+  if (S.mode?.kind === 'platform' || S.drag?.kind === 'platform') {
+    const spots = platformSpots();
+    const hover = S.hover && nearestSpot(spots, S.hover);
+    for (const sp of spots) {
+      const on = hover && hover.piece === sp.piece && hover.side === sp.side;
+      el('polygon', { points: ptsAttr([...sp.strip.edge, ...sp.strip.outer.slice().reverse()]), fill: on ? 'rgba(35,120,65,.55)' : 'rgba(35,120,65,.16)', stroke: 'rgba(35,120,65,.6)', 'stroke-width': 0.3, 'stroke-dasharray': '1 1' }, L);
+    }
+  }
+
+  // level crossings: road plates across LX pieces, barriers and lights
+  for (const pc of S.layout.pieces) {
+    if (pc.t !== 'LX') continue;
+    const q = pathPose(pc, 0, 8), down = crossingClosed(pc.id);
     const g = el('g', { transform: `translate(${q.x} ${q.y}) rotate(${q.h})` }, X);
-    el('rect', { x: -7, y: -22, width: 14, height: 44, fill: '#5b5e63', opacity: 0.9, stroke: sel ? '#0055bf' : 'none', 'stroke-width': 0.8 }, g);
-    el('line', { x1: -7, y1: -22, x2: -7, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
-    el('line', { x1: 7, y1: -22, x2: 7, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
+    el('rect', { x: -7, y: -22, width: 14, height: 44, fill: '#5b5e63', opacity: 0.92 }, g);
+    for (const x of [-7, 7]) el('line', { x1: x, y1: -22, x2: x, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
     for (const y of [-18, -10, 10, 18]) el('line', { x1: -6, y1: y, x2: 6, y2: y, stroke: '#fff', 'stroke-width': 0.4, 'stroke-dasharray': '1.2 1' }, g);
-    const down = crossingClosed(x.uid);
-    for (const [bx, by, dir] of [[-9, -13, 1], [9, 13, -1]]) {
+    for (const [bx, by, dir] of [[-9, -12, 1], [9, 12, -1]]) {
       el('circle', { cx: bx, cy: by, r: 1.1, fill: '#2b2d31' }, g);
       const lit = down && Math.floor(performance.now() / 400) % 2 === (dir > 0 ? 0 : 1);
-      el('circle', { cx: bx + (dir > 0 ? -2.2 : 2.2), cy: by, r: 0.9, fill: lit ? '#ff2a2a' : '#5a1a1a' }, g);
-      const len = 11;
-      const x2 = down ? bx + dir * len : bx, y2 = down ? by : by + (dir > 0 ? -1 : 1) * 0.0 - dir * len * 0.95;
-      el('line', { x1: bx, y1: by, x2, y2: down ? by : by - dir * len, stroke: '#fff', 'stroke-width': 1.1, 'stroke-linecap': 'round' }, g);
-      el('line', { x1: bx, y1: by, x2, y2: down ? by : by - dir * len, stroke: '#d01012', 'stroke-width': 1.1, 'stroke-dasharray': '1.6 1.6', 'stroke-linecap': 'round' }, g);
-      void y2;
+      el('circle', { cx: bx - dir * 2.2, cy: by, r: 0.9, fill: lit ? '#ff2a2a' : '#5a1a1a' }, g);
+      const x2 = down ? bx + dir * 11 : bx, y2 = down ? by : by - dir * 11;
+      el('line', { x1: bx, y1: by, x2, y2, stroke: '#fff', 'stroke-width': 1.1, 'stroke-linecap': 'round' }, g);
+      el('line', { x1: bx, y1: by, x2, y2, stroke: '#d01012', 'stroke-width': 1.1, 'stroke-dasharray': '1.6 1.6', 'stroke-linecap': 'round' }, g);
     }
-    if (S.tab === 'track' || sel) {
-      const t = el('text', { x: q.x, y: q.y - 24, class: 'label small', 'text-anchor': 'middle' }, X);
-      t.textContent = x.name || 'Level crossing';
+    if (pc.name) { const t = el('text', { x: q.x, y: q.y - 25, class: 'label small', 'text-anchor': 'middle' }, X); t.textContent = pc.name; }
+  }
+
+  // servo spots: empty circle where a servo can go, filled once a module's servo is there
+  const placingServo = S.drag?.kind === 'servo' || S.mode?.kind === 'servo';
+  for (const pc of S.layout.pieces) {
+    const sp = S.track.servoSpotOf(pc);
+    if (!sp) continue;
+    const own = servoOwner(pc.id);
+    if (own) {
+      el('circle', { cx: sp.x, cy: sp.y, r: 2.6, fill: modColour(own.m), stroke: '#fff', 'stroke-width': 0.5 }, X);
+      const t = el('text', { x: sp.x, y: sp.y + 1.1, 'text-anchor': 'middle', 'font-size': 3, fill: '#fff', 'font-weight': 700 }, X);
+      t.textContent = `S${own.i + 1}`;
+    } else {
+      const hl = placingServo;
+      el('circle', { cx: sp.x, cy: sp.y, r: hl ? 3.2 : 2.6, fill: hl ? 'rgba(35,120,65,.18)' : 'rgba(255,255,255,.6)', stroke: hl ? '#237841' : '#8a8f96', 'stroke-width': hl ? 0.7 : 0.45, 'stroke-dasharray': '1 0.8' }, X);
     }
   }
-}
-
-function offsetPtsSide(pts, d) {
-  return pts.map((p) => { const a = (p.h + 90) * Math.PI / 180; return { x: p.x + d * Math.cos(a), y: p.y + d * Math.sin(a), h: p.h }; });
-}
-
-function crossingClosed(uid) {
-  if (S.tab !== 'run') return false;
-  if (S.runMode === 'sim' && S.sim) return !!S.sim.world.crossings.get(uid);
-  return !!S.live?.ctl.xings.get(uid)?.closed;
 }
 
 function renderHandles() {
@@ -209,6 +286,7 @@ function sensorOn(mod, i) {
 function renderAccessories() {
   const L = view.layers.acc, C = view.layers.cables;
   L.replaceChildren(); C.replaceChildren();
+  S.hits = [];
   if (S.tab === 'track') return;
   for (const m of S.layout.modules) {
     const hw = moduleHw(S.track, m), col = modColour(m), selected = S.tab === 'modules' && S.modSel === m.uid;
@@ -216,79 +294,65 @@ function renderAccessories() {
     const g = el('g', { opacity: dim ? 0.45 : 1 }, L);
 
     if (selected) {
-      for (const run of cableRuns(S.track, m, hw)) {
+      for (const run of cableRuns(S.track, m)) {
         const long = run.cm > 50;
-        const x0 = run.x0 ?? m.x, y0 = run.y0 ?? m.y;
-        el('line', { x1: x0, y1: y0, x2: run.x, y2: run.y, stroke: long ? '#d01012' : col, 'stroke-width': run.kind === 'signal' ? 0.7 : 0.5, 'stroke-dasharray': run.kind === 'signal' ? '3 1' : '1.5 1.2' }, C);
-        const t = el('text', { x: (x0 + run.x) / 2, y: (y0 + run.y) / 2, class: 'label small', fill: long ? '#d01012' : '#1f2328' }, C);
+        el('line', { x1: run.x0, y1: run.y0, x2: run.x, y2: run.y, stroke: long ? '#d01012' : col, 'stroke-width': run.kind === 'signal' ? 0.7 : 0.5, 'stroke-dasharray': run.kind === 'signal' ? '3 1' : '1.5 1.2' }, C);
+        const t = el('text', { x: (run.x0 + run.x) / 2, y: (run.y0 + run.y) / 2, class: 'label small', fill: long ? '#d01012' : '#1f2328' }, C);
         t.textContent = `${Math.round(run.cm)} cm`;
       }
     }
-    // sites + sensors
-    hw.sites.forEach((site, si) => {
-      const c = S.track.pose(site.center);
-      if (site.nfc) {
-        el('rect', { x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7, rx: 1, fill: 'none', stroke: '#7b3fa0', 'stroke-width': 0.6, transform: `rotate(${c.h} ${c.x} ${c.y})` }, g);
-      }
-      site.sensors.forEach((i) => {
-        const p = S.track.pose(hw.sensors[i].pos), on = sensorOn(m, i);
-        el('rect', { x: p.x - 0.9, y: p.y - 4.6, width: 1.8, height: 9.2, rx: 0.5, fill: on ? '#f2cd37' : col, stroke: '#1f2328', 'stroke-width': 0.25, transform: `rotate(${p.h} ${p.x} ${p.y})` }, g);
-      });
-      if (S.tab === 'modules' && selected) {
-        const t = el('text', { x: c.x, y: c.y - 6, class: 'label small', 'text-anchor': 'middle' }, g);
-        t.textContent = `site ${si + 1}${site.pair ? ' ⇄' : ''}${site.nfc ? ' NFC' : ''}`;
-      }
+    // detectors: a bar across the track; yellow while a train is over it
+    (m.detectors || []).forEach((d, i) => {
+      if (!S.track.piece(d.at.id)) return;
+      const p = S.track.pose(d.at), on = sensorOn(m, hw.sensors.findIndex((s) => s.uid === d.uid));
+      el('rect', { x: p.x - 0.9, y: p.y - 4.6, width: 1.8, height: 9.2, rx: 0.5, fill: on ? '#f2cd37' : col, stroke: '#1f2328', 'stroke-width': 0.25, transform: `rotate(${p.h} ${p.x} ${p.y})` }, g);
+      if (m.nfc === d.uid) el('rect', { x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7, rx: 1, fill: 'none', stroke: '#7b3fa0', 'stroke-width': 0.6, transform: `rotate(${p.h} ${p.x} ${p.y})` }, g);
+      S.hits.push({ x: p.x, y: p.y, r: 3.5, kind: 'detector', m, ref: d });
+      void i;
     });
-    // servo links
-    (m.servos || []).forEach((sv, i) => {
-      let x, y;
-      if (sv.crossing) {
-        if (!sv.at || !S.track.piece(sv.at.id)) return;
-        const q = S.track.pose(sv.at), a = (q.h - 90) * Math.PI / 180;
-        x = q.x + 24 * Math.cos(a) + 10 * Math.cos(q.h * Math.PI / 180); y = q.y + 24 * Math.sin(a) + 10 * Math.sin(q.h * Math.PI / 180);
-      } else {
-        const pc = S.track.piece(sv.piece);
-        if (!pc) return;
-        const p = pathPose(pc, 0, 8);
-        const a = (p.h + (pc.m ? 90 : -90)) * Math.PI / 180;
-        x = p.x + 7.5 * Math.cos(a); y = p.y + 7.5 * Math.sin(a);
-      }
-      el('circle', { cx: x, cy: y, r: 2.4, fill: col, stroke: '#fff', 'stroke-width': 0.5 }, g);
-      const t = el('text', { x, y: y + 1.1, 'text-anchor': 'middle', 'font-size': 3, fill: '#fff', 'font-weight': 700 }, g);
-      t.textContent = `S${i + 1}`;
-    });
+    // pairs: a faint link between the two detectors
+    for (const s of hw.sites) if (s.pair) {
+      const [a, b] = s.sensors.map((k) => S.track.pose(hw.sensors[k].pos));
+      el('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, stroke: col, 'stroke-width': 0.4, opacity: 0.6 }, g);
+    }
     // signal heads
     for (const h of hw.heads) {
       const p = S.track.pose(h.head.at);
       const travel = p.h + (h.head.dir > 0 ? 0 : 180);
       const postTravel = p.h + (h.postDir > 0 ? 0 : 180);
       const a = (postTravel - 90) * Math.PI / 180;       // the post stands left of its main direction
-      const along = h.twin === null ? 0 : (h.twin === 0 ? -0.8 : 0.8);   // each head extends away from its own direction, so twins sit back to back
+      const along = h.twin === null ? 0 : (h.twin === 0 ? -0.8 : 0.8);
       const t0 = postTravel * Math.PI / 180;
       const x = p.x + 7 * Math.cos(a) + along * Math.cos(t0), y = p.y + 7 * Math.sin(a) + along * Math.sin(t0);
       const n = h.head.lights, aspect = headAspect(m, h);
       const order = n === 2 ? ['R', 'G'] : ['R', 'A', 'G'];
       const hg = el('g', { transform: `translate(${x} ${y}) rotate(${travel + 90})` }, g);
       el('line', { x1: 0, y1: 0, x2: 0, y2: 4, stroke: '#555', 'stroke-width': 0.6 }, hg);
-      el('rect', { x: -1.8, y: -n * 2.6 - 0.6, width: 3.6, height: n * 2.6 + 1.2, rx: 1.6, fill: '#1b1d20', stroke: col, 'stroke-width': 0.5 }, hg);
+      const selItem = S.pop?.kind === 'signal' && S.pop.item === h.item;
+      el('rect', { x: -1.8, y: -n * 2.6 - 0.6, width: 3.6, height: n * 2.6 + 1.2, rx: 1.6, fill: '#1b1d20', stroke: selItem ? '#f2cd37' : col, 'stroke-width': selItem ? 0.9 : 0.5 }, hg);
       order.forEach((lamp, i) => {
-        const lit = aspect === lamp;
-        el('circle', { cx: 0, cy: -n * 2.6 + 1.3 + i * 2.6, r: 0.95, fill: lit ? LAMP[lamp] : '#3a3d42' }, hg);
+        el('circle', { cx: 0, cy: -n * 2.6 + 1.3 + i * 2.6, r: 0.95, fill: aspect === lamp ? LAMP[lamp] : '#3a3d42' }, hg);
       });
-      // arrow showing which direction the signal applies to
       el('path', { d: 'M-1.2,6.2 L0,4.6 L1.2,6.2', fill: 'none', stroke: col, 'stroke-width': 0.4 }, hg);
+      if (h.twin !== 1) S.hits.push({ x, y, r: 4, kind: 'signal', m, ref: h.item });
       if (S.tab === 'modules' && selected && h.twin !== 1) {
-        const lb = el('text', { x: x + 4 * Math.cos(a), y: y + 4 * Math.sin(a) + 1, class: 'label small', 'text-anchor': 'middle' }, g);
+        const lb = el('text', { x: x + 4.5 * Math.cos(a), y: y + 4.5 * Math.sin(a) + 1, class: 'label small', 'text-anchor': 'middle' }, g);
         lb.textContent = `${h.chain + 1}.${h.pos + 1}`;
       }
     }
+    // servo spots taken by this module are drawn with the scenery; register them for clicks
+    (m.servos || []).forEach((sv) => {
+      const pc = S.track.piece(sv.piece);
+      const sp = pc && S.track.servoSpotOf(pc);
+      if (sp) S.hits.push({ x: sp.x, y: sp.y, r: 3.2, kind: 'servo', m, ref: sv });
+    });
     // module box
-    const mg = el('g', { transform: `translate(${m.x} ${m.y})`, class: 'module-box', 'data-uid': m.uid }, L);
+    const mg = el('g', { transform: `translate(${m.x} ${m.y})` }, L);
     el('rect', { x: -9, y: -4.5, width: 18, height: 9, rx: 1.2, fill: col, stroke: selected ? '#f2cd37' : '#fff', 'stroke-width': selected ? 1 : 0.6 }, mg);
     for (const sx of [-4, 0, 4]) el('circle', { cx: sx, cy: -1.5, r: 1.1, fill: 'rgba(255,255,255,.25)' }, mg);
     const t = el('text', { x: 0, y: 3, 'text-anchor': 'middle', 'font-size': 2.3, fill: '#fff', 'font-weight': 700 }, mg);
     t.textContent = modId(m).slice(0, 16);
-    if (hw.warnings.length && S.tab === 'modules') el('circle', { cx: 8.5, cy: -4, r: 1.6, fill: '#f2cd37', stroke: '#1f2328', 'stroke-width': 0.3 }, mg);
+    S.hits.push({ x: m.x, y: m.y, r: 8, kind: 'module', m });
   }
 }
 
@@ -366,12 +430,18 @@ function renderAll() {
   renderScenery(); renderTrack(); renderHandles(); renderAccessories(); renderDynamic();
   renderSide();
   updateHint();
+  if (S.pop) renderPop();
 }
 
 function updateHint() {
   const m = S.mode;
   let h = '';
-  if (m?.kind === 'placeSite') h = `Click the track to place a ${m.pair ? 'sensor pair (direction and speed)' : 'single sensor'}. Esc to cancel.`;
+  if (m?.kind === 'platform') h = 'Click a green spot to add a platform piece there. Keep clicking to make the platform longer. Esc when done.';
+  else if (m?.kind === 'detector') h = 'Click the track to put the detector there. Esc to cancel.';
+  else if (m?.kind === 'nfc') h = "Click one of this module's detectors to put the NFC reader with it. Esc to cancel.";
+  else if (m?.kind === 'signal') h = 'Click beside the track: the signal stands on that side and faces trains that keep it on their left. Esc to cancel.';
+  else if (m?.kind === 'servo') h = 'Click an empty circle beside a set of points or a level crossing. Esc to cancel.';
+  else if (m?.kind === 'placeSite') h = `Click the track to place a ${m.pair ? 'sensor pair (direction and speed)' : 'single sensor'}. Esc to cancel.`;
   else if (m?.kind === 'placeHead') h = `Click beside the track: the signal goes on that side and faces trains that keep it on their left${m.both ? ', with a second head facing the other way' : ''}. It joins the end of chain ${m.chain + 1}. Esc to cancel.`;
   else if (m?.kind === 'linkServo') h = 'Click a set of points, or a level crossing for its barriers, to drive with this servo. Esc to cancel.';
   else if (m?.kind === 'moveModule') h = 'Click where the module sits on the layout. Esc to cancel.';
@@ -381,6 +451,7 @@ function updateHint() {
   else if (m?.kind === 'placeCrossing') h = 'Click the track where the road crosses it. Esc to cancel.';
   else if (m?.kind === 'xingLights') h = 'Click the level crossing whose lights are on this chain. Esc to cancel.';
   else if (S.tab === 'track') h = S.layout.pieces.length ? 'Pick a piece to attach it at the yellow connector. Drag a piece to move its group. F flip · T turn around · R rotate group · Del delete' : 'Pick a piece to start, or choose an example from File.';
+  else if (S.tab === 'modules') h = S.modSel ? 'Drag parts from the list onto the plan. Click a part on the plan to change or remove it.' : 'Add a module, or click one to select it.';
   else if (S.tab === 'run') h = 'Click points to switch them. Shift-click a section to mark it occupied or free.';
   $('#hint').textContent = h;
   $('#svg').classList.toggle('placing', !!m);
@@ -396,91 +467,61 @@ function renderSide() {
 
 function html(parent, str) { const d = document.createElement('div'); d.innerHTML = str; parent.append(...d.childNodes); return parent; }
 
+function platformIcon() {
+  return html(document.createElement('span'), '<svg viewBox="0 0 64 40" width="64" height="40"><rect x="4" y="22" width="56" height="7" fill="#9a9ea3"/><rect x="4" y="10" width="56" height="10" rx="1" fill="#d8d2c4" stroke="#b9b2a2"/><line x1="4" y1="19.4" x2="60" y2="19.4" stroke="#f2cd37" stroke-width="1"/></svg>').firstChild;
+}
+
 function sideTrack(side) {
-  html(side, '<h2>Pieces</h2>');
-  const groups = [
-    ['Straights', [['S16'], ['S8'], ['S4']]],
-    ['LEGO curves and switches', [['C40', true], ['C40', false], ['SW', true], ['SW', false], ['X90']]],
-    ['Wide curves (third party)', [['C56', true], ['C56', false], ['C72', true], ['C72', false], ['C88', true], ['C88', false], ['C104', true], ['C104', false], ['C120', true], ['C120', false]]],
-  ];
-  for (const [title, items] of groups) {
-    html(side, `<div class="muted" style="margin:8px 0 4px">${title}</div>`);
+  for (const group of PALETTE) {
+    html(side, `<h2>${esc(group.title)}</h2>`);
     const pal = document.createElement('div'); pal.className = 'palette'; side.append(pal);
-    for (const [t, left] of items) {
-      const def = PIECES[t];
+    for (const [t, left] of group.items) {
       const b = document.createElement('button'); b.className = 'piece-btn';
-      b.append(pieceIcon(t, left));
-      const label = def.isSwitch ? `Switch ${left ? 'L' : 'R'}` : def.group === 'Curves' ? `R${def.r} ${left ? 'L' : 'R'}` : def.name.replace('Straight ', 'S');
-      html(b, `<span>${label}</span>${def.third ? '<span class="third">3rd party</span>' : ''}`);
-      b.title = `${def.name}${def.part ? ` — ${def.part}` : ''}`;
-      b.onclick = () => addPiece(t, !!left);
+      if (t === 'PLATFORM') {
+        b.append(platformIcon());
+        html(b, '<span>Platform</span>');
+        b.title = 'One track piece long. Drag it beside a straight or curve, or click it and then click the green spots. Keep adding pieces to make it longer.';
+        if (S.mode?.kind === 'platform') b.style.borderColor = 'var(--accent2)';
+        b.addEventListener('pointerdown', (e) => startDrag(e, { kind: 'platform' }, b));
+      } else {
+        const def = PIECES[t];
+        b.append(pieceIcon(t, left));
+        const label = def.isSwitch ? `Switch ${left ? 'left' : 'right'}` : def.group === 'Curves' ? `R${def.r} ${left ? 'left' : 'right'}` : def.label || def.name;
+        html(b, `<span>${esc(label)}</span>`);
+        b.title = `${def.name}${def.part ? ` — ${def.part}` : ''}`;
+        b.onclick = () => addPiece(t, !!left);
+      }
       pal.append(b);
     }
   }
-  html(side, '<div class="muted" style="margin:8px 0 4px">Stations and crossings</div>');
-  const sc = document.createElement('div'); sc.className = 'row';
-  for (const [label, mode] of [['+ Platform', 'placePlatform'], ['+ Level crossing', 'placeCrossing']]) {
-    const b = document.createElement('button'); b.className = 'btn small'; b.textContent = label;
-    b.onclick = () => setMode({ kind: mode });
-    sc.append(b);
-  }
-  side.append(sc);
+  html(side, '<p class="muted">No third-party switches yet: tell me which ones you use and I\'ll add their geometry.</p>');
 
-  const obj = S.sel.obj && (S.sel.obj.kind === 'platform' ? S.layout.platforms : S.layout.crossings).find((o) => o.uid === S.sel.obj.uid);
   const pc = S.sel.piece != null ? S.track.piece(S.sel.piece) : null;
   html(side, '<h2>Selected</h2>');
-  if (obj) {
-    const f = (label, value, type, onchange, extra = {}) => {
-      const w = html(document.createElement('label'), label); w.className = 'field';
-      const i = document.createElement('input'); i.type = type; i.value = value; Object.assign(i, extra);
-      i.onchange = () => { snapshot(); onchange(type === 'number' ? +i.value : i.value.trim()); changed(); renderAll(); };
+  if (pc) {
+    const def = PIECES[pc.t];
+    html(side, `<div class="kv"><b>Piece</b><span>${esc(def.label || def.name)}${def.isSwitch || def.group === 'Curves' ? (pc.m ? ' (left)' : ' (right)') : ''}</span><b>Part</b><span>${esc(def.part || '')}</span></div>`);
+    if (pc.t === 'LX') {
+      const w = html(document.createElement('label'), 'Road name'); w.className = 'field';
+      const i = Object.assign(document.createElement('input'), { value: pc.name || '' });
+      i.onchange = () => { snapshot(); pc.name = i.value.trim(); changed(); renderAll(); };
       w.append(i); side.append(w);
-    };
-    if (S.sel.obj.kind === 'platform') {
-      const names = [...new Set(S.layout.platforms.map((p) => p.station).filter(Boolean))];
-      f('Station name', obj.station || '', 'text', (v) => { obj.station = v; }, { list: 'stationNames' });
-      if (!document.getElementById('stationNames')) document.body.append(Object.assign(document.createElement('datalist'), { id: 'stationNames' }));
-      $('#stationNames').innerHTML = names.map((n) => `<option value="${esc(n)}">`).join('');
-      f('Platform length (studs)', obj.len || 96, 'number', (v) => { obj.len = Math.max(32, Math.min(320, v || 96)); }, { min: 32, max: 320, step: 16 });
-      f('Stop for (seconds)', obj.dwell ?? 8, 'number', (v) => { obj.dwell = Math.max(0, Math.min(300, v || 0)); }, { min: 0, max: 300 });
-      html(side, `<div class="muted">${Math.round((obj.len || 96) * 0.8)} cm long. Trains on Auto that stop at stations halt with their front near the far end.</div>`);
-    } else {
-      f('Road name', obj.name || '', 'text', (v) => { obj.name = v; });
-      html(side, '<div class="muted">Closes when a train is within about 55 cm, or a section next to it is occupied. On the Modules tab, link a servo to it for the barriers and add its lights to a signal chain.</div>');
     }
     const row = document.createElement('div'); row.className = 'row';
-    if (S.sel.obj.kind === 'platform') {
-      const fl = document.createElement('button'); fl.className = 'btn small'; fl.textContent = 'Other side of the track';
-      fl.onclick = () => { snapshot(); obj.side = -(obj.side || 1); changed(); renderAll(); };
-      row.append(fl);
-    }
-    const del = document.createElement('button'); del.className = 'btn small red'; del.textContent = 'Delete';
-    del.onclick = () => {
-      snapshot();
-      if (S.sel.obj.kind === 'platform') S.layout.platforms = S.layout.platforms.filter((o) => o !== obj);
-      else {
-        S.layout.crossings = S.layout.crossings.filter((o) => o !== obj);
-        for (const m of S.layout.modules) { m.servos = m.servos.filter((s) => s.crossing !== obj.uid); m.chains = m.chains.map((ch) => ch.filter((h) => h.xing !== obj.uid)); }
-      }
-      S.sel.obj = null; changed(); renderAll();
-    };
-    row.append(del); side.append(row);
-  } else if (pc) {
-    const def = PIECES[pc.t];
-    html(side, `<div class="kv"><b>Piece</b><span>${esc(def.name)}${def.isSwitch || def.group === 'Curves' ? (pc.m ? ' (left)' : ' (right)') : ''}</span><b>Part</b><span>${esc(def.part || '')}</span></div>`);
-    const row = html(document.createElement('div'), '');
-    row.className = 'row';
     const btn = (label, fn, cls = 'btn small') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; row.append(b); };
     btn('Flip (F)', () => flipSelected());
     btn('Turn around (T)', () => turnSelected());
     btn('Rotate group (R)', () => rotateGroup());
     btn('Delete', () => deleteSelected(), 'btn small red');
-    if (def.isSwitch) btn(pc.st ? 'Default: diverging' : 'Default: straight', () => { snapshot(); pc.st = pc.st ? 0 : 1; changed(); renderAll(); });
+    if (def.isSwitch) btn(pc.st ? 'Starts diverging' : 'Starts straight', () => { snapshot(); pc.st = pc.st ? 0 : 1; changed(); renderAll(); });
     side.append(row);
-  } else html(side, '<div class="muted">Click a piece on the plan to select it.</div>');
+  } else html(side, '<div class="muted">Click a piece to select it. Click a platform to name or delete it.</div>');
 
+  const clash = S.track.allClashes();
+  if (clash.size) html(side, `<div class="warnbox">${clash.size} pieces overlap (shown red). Move or delete them: real track can't do that.</div>`);
   const open = S.track.openConns().length;
-  html(side, `<h2>Layout</h2><div class="kv"><b>Pieces</b><span>${S.layout.pieces.length}</span><b>Open ends</b><span>${open ? `${open} (green circles)` : 'none, every end connects'}</span></div>`);
+  const groups = platformGroups(S.track, S.layout.platformSegs);
+  html(side, `<h2>Layout</h2><div class="kv"><b>Pieces</b><span>${S.layout.pieces.length}</span><b>Open ends</b><span>${open ? `${open} (green circles)` : 'none, every end connects'}</span><b>Stations</b><span>${[...new Set(groups.map((g) => g.station))].filter(Boolean).map(esc).join(', ') || 'none'}</span></div>`);
   const bom = S.track.billOfMaterials();
   if (bom.length) {
     let t = '<h2>Parts list</h2><table><tr><th>Qty</th><th>Piece</th><th>Part</th></tr>';
@@ -493,111 +534,363 @@ function sideTrack(side) {
 }
 
 function sideModules(side) {
-  const row = html(document.createElement('div'), '<h2>Modules</h2>');
-  side.append(row);
+  html(side, '<h2>Modules</h2>');
   const add = document.createElement('button'); add.className = 'btn primary'; add.textContent = '+ Add module';
   add.onclick = () => {
     snapshot();
     const n = S.layout.modules.length + 1;
-    const m = { uid: `m${Date.now().toString(36)}`, name: `module-${n}`, mac: '', x: view.cx, y: view.cy, sites: [], servos: [], chains: [[], []] };
-    S.layout.modules.push(m); S.modSel = m.uid;
-    S.mode = { kind: 'moveModule', uid: m.uid };
+    const m = { uid: uid('m'), name: `module-${n}`, mac: '', x: view.cx, y: view.cy, detectors: [], nfc: null, strings: [[], []], servos: [] };
+    S.layout.modules.push(m); S.modSel = m.uid; S.focusName = true;
     changed(); renderAll();
   };
   side.append(add);
+  html(side, '<p class="muted">Each module has 3 detectors, 1 NFC reader, 2 signal strings of up to 5 signals, and 2 servos. Select a module, then drag its parts onto the plan.</p>');
 
-  const discovered = discoveredModules();
-  for (const m of S.layout.modules) {
-    const hw = moduleHw(S.track, m), sel = S.modSel === m.uid;
-    const card = document.createElement('div'); card.className = `card${sel ? ' sel' : ''}`;
-    card.onclick = (e) => { if (e.target === card || e.target.tagName === 'H3') { S.modSel = m.uid; renderAll(); } };
-    html(card, `<h3><span class="dot" style="background:${modColour(m)}"></span>${esc(modId(m))}<span class="muted" style="margin-left:auto">${hw.sensors.length} IR · ${(m.servos || []).length} servo · ${hw.chainPixels[0] + hw.chainPixels[1]} px</span></h3>`);
-    if (sel) {
-      const f = (label, value, onchange, list) => {
-        const w = html(document.createElement('label'), `${label}`); w.className = 'field';
-        const i = document.createElement('input'); i.value = value; if (list) i.setAttribute('list', list);
-        i.onchange = () => { snapshot(); onchange(i.value.trim()); changed(); renderAll(); };
-        w.append(i); card.append(w);
-      };
-      f('Name (its MQTT id)', m.name, (v) => { m.name = v.replace(/[^\w-]/g, '-'); });
-      f('Hardware (MAC from the bridge)', m.mac, (v) => { m.mac = v.toLowerCase().replace(/[^0-9a-f]/g, ''); }, 'macList');
-      if (!document.getElementById('macList')) document.body.append(Object.assign(document.createElement('datalist'), { id: 'macList' }));
-      $('#macList').innerHTML = discovered.map((d) => `<option value="${d}">`).join('');
-
-      const sec = (title) => html(card, `<div class="muted" style="margin:10px 0 2px;font-weight:600">${title}</div>`);
-      const item = (text, actions) => {
-        const it = html(document.createElement('div'), `<span class="grow">${text}</span>`); it.className = 'item';
-        for (const [label, fn, cls] of actions) { const b = document.createElement('button'); b.className = cls || 'btn small'; b.textContent = label; b.onclick = (e) => { e.stopPropagation(); fn(); }; it.append(b); }
-        card.append(it);
-      };
-      const btnRow = (btns) => { const r = document.createElement('div'); r.className = 'row'; for (const [label, fn] of btns) { const b = document.createElement('button'); b.className = 'btn small'; b.textContent = label; b.onclick = (e) => { e.stopPropagation(); fn(); }; r.append(b); } card.append(r); };
-
-      sec('Detection sites');
-      hw.sites.forEach((s, i) => item(`Site ${i + 1}: ${s.pair ? 'pair' : 'single'} (IR ${s.sensors.map((x) => x + 1).join('+')})`, [
-        [s.nfc ? 'NFC ✓' : 'NFC', () => { snapshot(); m.sites[i].nfc = !m.sites[i].nfc; changed(); renderAll(); }],
-        ['✕', () => { snapshot(); m.sites.splice(i, 1); changed(); renderAll(); }, 'btn small red'],
-      ]));
-      btnRow([['+ Sensor pair', () => setMode({ kind: 'placeSite', uid: m.uid, pair: true })], ['+ Single sensor', () => setMode({ kind: 'placeSite', uid: m.uid, pair: false })]]);
-
-      sec('Servos (points and crossing barriers)');
-      (m.servos || []).forEach((sv, i) => item(`Servo ${i + 1} → ${sv.crossing ? `crossing ${esc(S.layout.crossings.find((x) => x.uid === sv.crossing)?.name || '')} barriers` : `points #${sv.piece}`}`, [
-        [sv.invert ? 'Inverted' : 'Normal', () => { snapshot(); sv.invert = !sv.invert; changed(); renderAll(); }],
-        ['✕', () => { snapshot(); m.servos.splice(i, 1); changed(); renderAll(); }, 'btn small red'],
-      ]));
-      btnRow([['+ Link points or crossing', () => setMode({ kind: 'linkServo', uid: m.uid })]]);
-
-      [0, 1].forEach((c) => {
-        sec(`Signal chain ${c + 1} · ${hw.chainPixels[c]} of 16 pixels · wired module → ${c + 1}.1 → ${c + 1}.2 …`);
-        const ch = m.chains[c] || [];
-        ch.forEach((h, i) => item(h.xing ? `<b>${c + 1}.${i + 1}</b> crossing lights · ${esc(S.layout.crossings.find((x) => x.uid === h.xing)?.name || 'level crossing')} <span class="muted">(2 px)</span>` : `<b>${c + 1}.${i + 1}</b> ${h.lights}-light · ${h.both ? 'both ways' : 'one way'} <span class="muted">(${h.lights * (h.both ? 2 : 1)} px)</span>`, [
-          ...(h.xing ? [] : [['Facing', () => { snapshot(); cycleFacing(h); changed(); renderAll(); }]]),
-          ['▲', () => { if (i > 0) { snapshot(); [ch[i - 1], ch[i]] = [ch[i], ch[i - 1]]; changed(); renderAll(); } }],
-          ['▼', () => { if (i < ch.length - 1) { snapshot(); [ch[i + 1], ch[i]] = [ch[i], ch[i + 1]]; changed(); renderAll(); } }],
-          [`→${2 - c}`, () => { snapshot(); ch.splice(i, 1); (m.chains[1 - c] ||= []).push(h); changed(); renderAll(); }],
-          ['✕', () => { snapshot(); ch.splice(i, 1); changed(); renderAll(); }, 'btn small red'],
-        ]));
-        btnRow([
-          ['+ 3-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3 })],
-          ['+ 2-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2 })],
-          ['+ 3-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3, both: true })],
-          ['+ 2-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2, both: true })],
-          ...(S.layout.crossings.length ? [['+ Crossing lights', () => setMode({ kind: 'xingLights', uid: m.uid, chain: c })]] : []),
-        ]);
-      });
-
-      for (const w of hw.warnings) html(card, `<div class="warnbox">${esc(w)}</div>`);
-      const long = cableRuns(S.track, m, hw).filter((r) => r.cm > 50);
-      if (long.length) html(card, `<div class="warnbox">${long.length} accessory cable run${long.length > 1 ? 's are' : ' is'} over 50 cm (shown red). Move the module closer or use longer leads.</div>`);
-
-      btnRow([
-        ['Move on plan', () => setMode({ kind: 'moveModule', uid: m.uid })],
-        ['Send settings to module', () => pushCfg(m, hw)],
-        ['Identify', () => activeBus()?.publish(`train/module/${modId(m)}/cmd/ident`, { ms: 5000 })],
-        ['Delete module', () => { snapshot(); S.layout.modules = S.layout.modules.filter((x) => x !== m); changed(); renderAll(); toast(`Deleted ${modId(m)}. Ctrl+Z to undo.`); }],
-      ]);
+  if (S.claim) {
+    const box = html(document.createElement('div'), `<b>A module pressed its BOOT button</b> <span class="muted">(${esc(S.claim)})</span><br>Which module on the plan is it?`);
+    box.className = 'okbox';
+    for (const m of S.layout.modules) {
+      const b = document.createElement('button'); b.className = 'btn small'; b.style.margin = '4px 4px 0 0'; b.textContent = modId(m) + (m.mac ? ' (relink)' : '');
+      b.onclick = () => claimModule(m, S.claim);
+      box.append(b);
     }
+    const no = document.createElement('button'); no.className = 'btn small ghost'; no.textContent = 'Ignore';
+    no.onclick = () => { S.claim = null; renderSide(); };
+    box.append(no);
+    side.append(box);
+  }
+
+  for (const m of S.layout.modules) {
+    const sel = S.modSel === m.uid, u = usage(m);
+    const card = document.createElement('div'); card.className = `card${sel ? ' sel' : ''}`;
+    html(card, `<h3><span class="dot" style="background:${modColour(m)}"></span><span class="grow">${esc(modId(m))}</span><span class="muted">${m.mac ? 'linked' : 'not linked'}</span></h3>`);
+    card.querySelector('h3').style.cursor = 'pointer';
+    card.querySelector('h3').onclick = () => { S.modSel = sel ? null : m.uid; S.pop = null; renderAll(); };
+    if (sel) moduleCard(card, m, u);
     side.append(card);
   }
-  if (!S.layout.modules.length) html(side, '<p class="muted">Add a module, place it next to the track, then give it sensors, point servos and signals. Each module has 4 IR inputs, 1 NFC reader, 2 servo outputs and 2 signal chains.</p>');
+
+  const all = checks(S.track, S.layout).filter((c) => c.level === 'warn' || S.pi);
+  if (all.length) {
+    html(side, '<h2>Checks</h2>');
+    for (const c of all) html(side, `<div class="${c.level === 'warn' ? 'warnbox' : 'okbox'}">${esc(c.msg)}</div>`);
+  }
 }
 
-// one way -> the other way -> both ways (a back-to-back pair) -> one way ...
-function cycleFacing(h) {
-  if (h.both) { h.both = false; }
-  else if (h.flipped) { h.both = true; h.flipped = false; h.dir = -h.dir; }
-  else { h.dir = -h.dir; h.flipped = true; }
+function moduleCard(card, m, u) {
+  const name = Object.assign(document.createElement('input'), { value: m.name });
+  const w = html(document.createElement('label'), 'Name'); w.className = 'field'; w.append(name); card.append(w);
+  name.onchange = () => { snapshot(); m.name = name.value.trim().replace(/[^\w-]+/g, '-') || m.name; changed(); renderAll(); };
+  if (S.focusName) { S.focusName = false; setTimeout(() => { name.focus(); name.select(); }, 0); }
+
+  html(card, '<div class="muted" style="margin:8px 0 4px;font-weight:600">Parts to place: drag onto the plan</div>');
+  const tray = document.createElement('div'); tray.className = 'tray';
+  const chip = (label, left, max, spec, hint) => {
+    const c = html(document.createElement('button'), `<span>${label}</span><b>${left}</b>`);
+    c.className = 'chip'; c.title = hint; c.disabled = left <= 0;
+    if (S.mode?.uid === m.uid && S.mode.kind === spec.kind && S.mode.chain === spec.chain) c.classList.add('on');
+    c.addEventListener('pointerdown', (e) => { if (left > 0) startDrag(e, { ...spec, uid: m.uid }, c); });
+    tray.append(c);
+    void max;
+  };
+  chip('Detector', LIMITS.detectors - u.detectors, LIMITS.detectors, { kind: 'detector' }, 'Drop on the track. A signal brings its own detector, so you only need these for extra places.');
+  chip('NFC reader', LIMITS.nfc - u.nfc, 1, { kind: 'nfc' }, "Drop on one of this module's detectors: it reads each train's tag there.");
+  chip('Signal · string 1', LIMITS.perString - u.strings[0], LIMITS.perString, { kind: 'signal', chain: 0 }, 'Drop beside the track. It faces trains that keep it on their left, and brings a detector just past it.');
+  chip('Signal · string 2', LIMITS.perString - u.strings[1], LIMITS.perString, { kind: 'signal', chain: 1 }, 'Drop beside the track. It faces trains that keep it on their left, and brings a detector just past it.');
+  chip('Servo', LIMITS.servos - u.servos, LIMITS.servos, { kind: 'servo' }, 'Drop into the empty circle beside a set of points or a level crossing.');
+  card.append(tray);
+
+  // what's placed, with the string order that sets how the signals are wired
+  const list = document.createElement('div'); list.style.marginTop = '8px';
+  (m.strings || []).forEach((ch, c) => {
+    if (!ch.length) return;
+    html(list, `<div class="muted" style="margin-top:6px">String ${c + 1}: wired module → ${ch.map((_, i) => `${c + 1}.${i + 1}`).join(' → ')}</div>`);
+    ch.forEach((it, i) => {
+      const row = html(document.createElement('div'), `<span class="grow"><b>${c + 1}.${i + 1}</b> ${it.xing ? `crossing lights · ${esc(S.track.piece(it.xing)?.name || 'level crossing')}` : `${it.lights}-light signal${it.both ? ', both ways' : ''}`}</span>`);
+      row.className = 'item';
+      const mk = (label, fn, cls = 'btn small') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; row.append(b); };
+      if (i > 0) mk('▲', () => { snapshot(); [ch[i - 1], ch[i]] = [ch[i], ch[i - 1]]; changed(); renderAll(); });
+      if (i < ch.length - 1) mk('▼', () => { snapshot(); [ch[i + 1], ch[i]] = [ch[i], ch[i + 1]]; changed(); renderAll(); });
+      if (!it.xing) mk('Edit', () => openPop({ kind: 'signal', m, item: it }));
+      list.append(row);
+    });
+  });
+  if ((m.detectors || []).length) html(list, `<div class="muted" style="margin-top:6px">${m.detectors.length} detector${m.detectors.length > 1 ? 's' : ''}${m.nfc ? ', 1 with the NFC reader' : ''}. Click one on the plan to remove it.</div>`);
+  card.append(list);
+
+  const row = document.createElement('div'); row.className = 'row';
+  const b = (label, fn, cls = 'btn small') => { const x = document.createElement('button'); x.className = cls; x.textContent = label; x.onclick = fn; row.append(x); };
+  b('Identify', () => activeBus()?.publish(`train/module/${modId(m)}/cmd/ident`, { ms: 5000 }));
+  if (m.mac) b('Unlink', () => { snapshot(); m.mac = ''; changed(); renderAll(); });
+  b('Delete module', () => { snapshot(); S.layout.modules = S.layout.modules.filter((x) => x !== m); S.modSel = null; changed(); renderAll(); toast(`Deleted ${modId(m)}. Ctrl+Z to undo.`); }, 'btn small red');
+  card.append(row);
+  html(card, `<div class="muted">${m.mac ? `Linked to ${esc(m.mac)}. ` : 'To link the real board: with the Pi running, press the BOOT button on the module and pick this one. '}Drag the coloured box on the plan to show where it sits.</div>`);
 }
 
-function discoveredModules() {
-  const ctl = S.live?.ctl;
-  return ctl ? [...ctl.modState.keys()].filter((k) => /^[0-9a-f]{12}$/.test(k)) : [];
+// ---- placing parts ----------------------------------------------------------------
+function freeServoSpot(p, maxD = 10) {
+  let best = null;
+  for (const pc of S.layout.pieces) {
+    const sp = S.track.servoSpotOf(pc);
+    if (!sp || servoOwner(pc.id)) continue;
+    const d = Math.hypot(sp.x - p.x, sp.y - p.y);
+    if (d < maxD && (!best || d < best.d)) best = { pc, sp, d };
+  }
+  return best;
 }
 
-function pushCfg(m, hw) {
-  const bus = activeBus();
-  if (!bus) { toast('Start Live mode (Run tab) to send settings to a real module.', 'warn'); return; }
-  bus.publish(`train/module/${modId(m)}/cmd/cfg`, hw.cfg);
-  toast(`Settings sent to ${modId(m)}: ${hw.sensors.length} sensors, ${hw.sites.length} sites, chains ${hw.chainPixels.join('/')} px. The module reboots to apply them.`);
+function sideOfTrack(near, p) {
+  const pose = S.track.pose(near);
+  const hx = Math.cos(pose.h * Math.PI / 180), hy = Math.sin(pose.h * Math.PI / 180);
+  return hx * (p.y - pose.y) - hy * (p.x - pose.x) < 0 ? 1 : -1;   // left of +s => faces +s
+}
+
+// Where a dragged part would land; null if nowhere sensible.
+function dropTarget(spec, p) {
+  const m = S.layout.modules.find((x) => x.uid === spec.uid);
+  if (spec.kind === 'platform') return nearestSpot(platformSpots(), p);
+  if (spec.kind === 'servo') return freeServoSpot(p);
+  if (spec.kind === 'nfc') {
+    let best = null;
+    for (const d of m?.detectors || []) {
+      const q = S.track.pose(d.at), dd = Math.hypot(q.x - p.x, q.y - p.y);
+      if (dd < 10 && (!best || dd < best.dd)) best = { d, q, dd };
+    }
+    return best;
+  }
+  const near = S.track.nearest(p.x, p.y, spec.kind === 'signal' ? 14 : 8);
+  if (!near) return null;
+  return { near, dir: spec.kind === 'signal' ? sideOfTrack(near, p) : 0 };
+}
+
+function placeDrop(spec, p) {
+  const tgt = dropTarget(spec, p);
+  const m = S.layout.modules.find((x) => x.uid === spec.uid);
+  if (!tgt) {
+    toast({ platform: 'Drop the platform on one of the green spots beside the track.', servo: 'Drop the servo into an empty circle beside points or a level crossing.', nfc: "Drop the NFC reader on one of this module's detectors.", detector: 'Drop the detector on the track.', signal: 'Drop the signal beside the track.' }[spec.kind]);
+    return false;
+  }
+  snapshot();
+  if (spec.kind === 'platform') {
+    // join the station of a neighbouring platform piece, or start a new station
+    const groups = platformGroups(S.track, [...S.layout.platformSegs, { piece: tgt.piece, side: tgt.side }]);
+    const g = groups.find((x) => x.chain.some((s) => s.piece === tgt.piece && s.side === tgt.side));
+    let station = g?.station;
+    if (!station) {
+      const names = new Set(S.layout.platformSegs.map((s) => s.station));
+      let n = 1; while (names.has(`Station ${n}`)) n++;
+      station = `Station ${n}`;
+      if (!S.layout.stations.some((s) => s.name === station)) S.layout.stations.push({ name: station, dwell: 8 });
+    }
+    S.layout.platformSegs.push({ piece: tgt.piece, side: tgt.side, station });
+  } else if (spec.kind === 'servo') {
+    m.servos.push({ piece: tgt.pc.id, invert: false });
+    if (tgt.pc.t === 'LX') {
+      // the crossing's lights go on whichever string has room
+      const c = [0, 1].sort((a, b) => stringHeads(m.strings[a]) - stringHeads(m.strings[b])).find((k) => stringHeads(m.strings[k]) < LIMITS.perString);
+      if (c !== undefined) m.strings[c].push({ uid: uid('i'), xing: tgt.pc.id });
+    }
+  } else if (spec.kind === 'nfc') {
+    m.nfc = tgt.d.uid;
+  } else if (spec.kind === 'detector') {
+    m.detectors.push({ uid: uid('d'), at: { id: tgt.near.id, p: tgt.near.p, s: +tgt.near.s.toFixed(2) }, auto: false });
+  } else if (spec.kind === 'signal') {
+    const at = { id: tgt.near.id, p: tgt.near.p, s: +tgt.near.s.toFixed(2) };
+    const item = { uid: uid('s'), at, dir: tgt.dir, lights: 3, both: false, det: null };
+    m.strings[spec.chain].push(item);
+    attachDetector(m, item);
+    S.mode = null;
+    changed(); renderAll();
+    openPop({ kind: 'signal', m, item, screen: S.lastPointer });
+    return true;
+  }
+  if (spec.kind !== 'platform') S.mode = null;
+  changed(); renderAll();
+  return true;
+}
+
+// Every signal needs a detector at it (both ways) or just past it (one way).
+function attachDetector(m, item) {
+  const mine = item.det && m.detectors.find((d) => d.uid === item.det);
+  if (mine?.auto) m.detectors = m.detectors.filter((d) => d !== mine);
+  item.det = null;
+  const want = item.both ? item.at : S.track.offset({ ...item.at, dir: item.dir }, item.dir * SIGNAL_DET_OFFSET, () => 0);
+  // an existing detector there will do
+  const found = item.both ? null : detectorAhead(S.track, S.layout, item.at, item.dir);
+  if (found) { item.det = found.d.uid; return; }
+  if (m.detectors.length >= LIMITS.detectors) {
+    toast(`${modId(m)} has no free detector for this signal. It needs one just past the signal: free one up, or use another module's.`, 'warn');
+    return;
+  }
+  const d = { uid: uid('d'), at: { id: want.id, p: want.p, s: +want.s.toFixed(2) }, auto: true };
+  m.detectors.push(d);
+  item.det = d.uid;
+}
+
+function claimModule(m, mac) {
+  snapshot();
+  for (const o of S.layout.modules) if (o.mac === mac) o.mac = '';
+  m.mac = mac;
+  S.claim = null;
+  changed();
+  save();
+  // send it the settings that match the plan straight away (by MAC: the new name may not be live yet)
+  activeBus()?.publish(`train/module/${mac}/cmd/cfg`, moduleHw(S.track, m).cfg);
+  toast(`${modId(m)} is now linked to the module ${mac} and has been sent its settings.`);
+  renderAll();
+}
+
+// ---- pop-up editors on the plan ---------------------------------------------------
+function openPop(pop) {
+  S.pop = pop;
+  renderPop();
+  renderAll();
+}
+
+function closePop() { S.pop = null; $('#pop').classList.add('hidden'); }
+
+function renderPop() {
+  const box = $('#pop');
+  const P = S.pop;
+  if (!P) { box.classList.add('hidden'); return; }
+  box.replaceChildren();
+  const btn = (label, fn, cls = 'btn small') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = (e) => { e.stopPropagation(); fn(); }; return b; };
+  const row = (...els) => { const r = document.createElement('div'); r.className = 'row'; r.append(...els); box.append(r); return r; };
+  const title = (t) => html(box, `<div class="pop-title">${t}</div>`);
+  const edit = (fn) => { snapshot(); fn(); changed(); renderAll(); renderPop(); };
+  if (P.kind === 'signal') {
+    const it = P.item, m = P.m;
+    if (!m.strings.some((ch) => ch.includes(it))) return closePop();
+    const c = m.strings.findIndex((ch) => ch.includes(it)), i = m.strings[c].indexOf(it);
+    title(`Signal ${c + 1}.${i + 1} · ${esc(modId(m))}`);
+    const seg = (opts, cur, set) => { const r = document.createElement('div'); r.className = 'seg'; for (const [v, label] of opts) { const b = btn(label, () => edit(() => set(v)), `btn small${cur === v ? ' primary' : ''}`); r.append(b); } return r; };
+    html(box, '<div class="muted">Faces</div>');
+    row(seg([[false, 'One way'], [true, 'Both ways']], !!it.both, (v) => { it.both = v; attachDetector(m, it); }),
+      btn('Flip ⇄', () => edit(() => { it.dir = -it.dir; attachDetector(m, it); })));
+    html(box, '<div class="muted">Lights</div>');
+    row(seg([[3, '3-light'], [2, '2-light']], it.lights, (v) => { it.lights = v; }));
+    const other = 1 - c;
+    row(btn(`Move to string ${other + 1}`, () => edit(() => {
+      if (stringHeads(m.strings[other]) + itemHeads(it) > LIMITS.perString) return toast(`String ${other + 1} is full.`);
+      m.strings[c].splice(i, 1); m.strings[other].push(it);
+    }), stringHeads(m.strings[other]) + itemHeads(it) > LIMITS.perString ? 'btn small' : 'btn small'),
+    btn('Delete', () => { snapshot(); m.strings[c].splice(i, 1); const d = m.detectors.find((x) => x.uid === it.det && x.auto); if (d) { m.detectors = m.detectors.filter((x) => x !== d); if (m.nfc === d.uid) m.nfc = null; } changed(); closePop(); renderAll(); }, 'btn small red'));
+    html(box, `<div class="muted">${it.det ? 'Its detector is the bar just past it.' : '<span style="color:var(--warn)">No detector past it yet.</span>'}</div>`);
+  } else if (P.kind === 'detector') {
+    const { m, ref: d } = P;
+    title(`Detector · ${esc(modId(m))}`);
+    const used = m.strings.flat().some((it) => it.det === d.uid);
+    html(box, `<div class="muted">${used ? 'This is the detector for a signal: deleting it leaves the signal without one.' : 'An extra detector.'}${m.nfc === d.uid ? ' The NFC reader is here.' : ''}</div>`);
+    row(...(m.nfc === d.uid ? [btn('Remove NFC reader', () => edit(() => { m.nfc = null; }))] : []),
+      btn('Delete', () => { snapshot(); m.detectors = m.detectors.filter((x) => x !== d); if (m.nfc === d.uid) m.nfc = null; for (const it of m.strings.flat()) if (it.det === d.uid) it.det = null; changed(); closePop(); renderAll(); }, 'btn small red'));
+  } else if (P.kind === 'servo') {
+    const { m, ref: sv } = P;
+    const pc = S.track.piece(sv.piece);
+    title(`Servo · ${esc(modId(m))} → ${pc?.t === 'LX' ? 'level crossing' : `points #${sv.piece}`}`);
+    row(btn(sv.invert ? 'Direction: reversed' : 'Direction: normal', () => edit(() => { sv.invert = !sv.invert; })),
+      btn('Remove', () => { snapshot(); m.servos = m.servos.filter((x) => x !== sv); if (pc?.t === 'LX') m.strings = m.strings.map((ch) => ch.filter((it) => it.xing !== pc.id)); changed(); closePop(); renderAll(); }, 'btn small red'));
+  } else if (P.kind === 'platform') {
+    const g = platformGroups(S.track, S.layout.platformSegs).find((x) => x.uid === P.group);
+    if (!g) return closePop();
+    title(`Platform · ${Math.round(g.len * 0.8)} cm`);
+    const name = Object.assign(document.createElement('input'), { value: g.station, placeholder: 'Station name' });
+    name.setAttribute('list', 'stationNames');
+    if (!document.getElementById('stationNames')) document.body.append(Object.assign(document.createElement('datalist'), { id: 'stationNames' }));
+    $('#stationNames').innerHTML = [...new Set(S.layout.platformSegs.map((s) => s.station))].map((n) => `<option value="${esc(n)}">`).join('');
+    name.onchange = () => edit(() => {
+      const v = name.value.trim() || g.station;
+      for (const s of g.chain) s.station = v;
+      if (!S.layout.stations.some((x) => x.name === v)) S.layout.stations.push({ name: v, dwell: S.layout.stations.find((x) => x.name === g.station)?.dwell ?? 8 });
+    });
+    const f = html(document.createElement('label'), 'Station name'); f.className = 'field'; f.append(name); box.append(f);
+    const st = S.layout.stations.find((x) => x.name === g.station) || { name: g.station, dwell: 8 };
+    const dw = Object.assign(document.createElement('input'), { type: 'number', min: 0, max: 300, value: st.dwell ?? 8 });
+    dw.onchange = () => edit(() => { let s = S.layout.stations.find((x) => x.name === g.station); if (!s) S.layout.stations.push(s = { name: g.station }); s.dwell = Math.max(0, Math.min(300, +dw.value || 0)); });
+    const f2 = html(document.createElement('label'), 'Trains stop for (seconds)'); f2.className = 'field'; f2.append(dw); box.append(f2);
+    const seg = P.seg;
+    row(...(seg && g.chain.length > 1 ? [btn('Delete this piece', () => { snapshot(); S.layout.platformSegs = S.layout.platformSegs.filter((s) => !(s.piece === seg.piece && s.side === seg.side)); changed(); closePop(); renderAll(); })] : []),
+      btn('Delete platform', () => { snapshot(); const keys = new Set(g.chain.map((s) => `${s.piece}:${s.side}`)); S.layout.platformSegs = S.layout.platformSegs.filter((s) => !keys.has(`${s.piece}:${s.side}`)); changed(); closePop(); renderAll(); }, 'btn small red'));
+    const others = platformGroups(S.track, S.layout.platformSegs).filter((x) => x.station === g.station).length;
+    if (others > 1) row(btn(`Delete station ${g.station} (${others} platforms)`, () => { snapshot(); S.layout.platformSegs = S.layout.platformSegs.filter((s) => s.station !== g.station); S.layout.stations = S.layout.stations.filter((s) => s.name !== g.station); changed(); closePop(); renderAll(); }, 'btn small red'));
+  } else if (P.kind === 'lx') {
+    const pc = S.track.piece(P.piece);
+    if (!pc) return closePop();
+    title('Level crossing');
+    const name = Object.assign(document.createElement('input'), { value: pc.name || '', placeholder: 'Road name' });
+    name.onchange = () => edit(() => { pc.name = name.value.trim(); });
+    const f = html(document.createElement('label'), 'Road name'); f.className = 'field'; f.append(name); box.append(f);
+    html(box, `<div class="muted">${servoOwner(pc.id) ? 'Barriers are driven by a module servo.' : 'On the Modules tab, drag a servo into its circle for the barriers. Its lights go on that module\'s signal string.'}</div>`);
+  }
+  // put it next to where it was opened, inside the plan
+  const stage = $('.stage').getBoundingClientRect();
+  const at = P.screen || S.lastPointer || { x: stage.left + 200, y: stage.top + 200 };
+  box.classList.remove('hidden');
+  const bw = box.offsetWidth, bh = box.offsetHeight;
+  box.style.left = `${Math.max(8, Math.min(stage.width - bw - 8, at.x - stage.left + 14))}px`;
+  box.style.top = `${Math.max(8, Math.min(stage.height - bh - 8, at.y - stage.top + 14))}px`;
+}
+
+// ---- dragging parts from the palette and the tray ---------------------------------
+function startDrag(e, spec, srcEl) {
+  e.preventDefault();
+  const start = { x: e.clientX, y: e.clientY };
+  let moved = false, ghost = null;
+  const move = (ev) => {
+    S.lastPointer = { x: ev.clientX, y: ev.clientY };
+    if (!moved && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) > 5) {
+      moved = true;
+      S.drag = spec;
+      ghost = srcEl.cloneNode(true);
+      ghost.className = `${srcEl.className} drag-ghost`;
+      document.body.append(ghost);
+    }
+    if (!moved) return;
+    ghost.style.left = `${ev.clientX + 8}px`; ghost.style.top = `${ev.clientY + 8}px`;
+    const r = $('#svg').getBoundingClientRect();
+    const over = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+    S.hover = over ? view.toWorld(ev) : null;
+    renderScenery(); renderPreview();
+  };
+  const up = (ev) => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    ghost?.remove();
+    if (moved) {
+      const r = $('#svg').getBoundingClientRect();
+      const over = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+      S.drag = null; S.hover = null;
+      if (over) { if (placeDrop(spec, view.toWorld(ev)) && spec.kind === 'platform') S.mode = { kind: 'platform' }; }
+      renderAll();
+    } else {
+      // a click: arm it, then click on the plan (platforms stay armed so you can keep adding)
+      S.mode = S.mode?.kind === spec.kind && S.mode.uid === spec.uid && S.mode.chain === spec.chain ? null : spec;
+      renderAll();
+    }
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+}
+
+// Preview of where the part being dragged (or armed) would go.
+function renderPreview() {
+  const H = view.layers.handles;
+  if (S.tab !== 'track') H.replaceChildren(); else renderHandles();
+  const spec = S.drag || (S.mode && ['detector', 'nfc', 'signal', 'servo'].includes(S.mode.kind) ? S.mode : null);
+  if (!spec || !S.hover || spec.kind === 'platform') return;
+  const t = dropTarget(spec, S.hover);
+  if (!t) return;
+  if (spec.kind === 'servo') el('circle', { cx: t.sp.x, cy: t.sp.y, r: 3.4, fill: 'rgba(0,85,191,.35)', stroke: '#0055bf', 'stroke-width': 0.6 }, H);
+  else if (spec.kind === 'nfc') el('rect', { x: t.q.x - 4, y: t.q.y - 4, width: 8, height: 8, rx: 1, fill: 'rgba(123,63,160,.25)', stroke: '#7b3fa0', 'stroke-width': 0.6, transform: `rotate(${t.q.h} ${t.q.x} ${t.q.y})` }, H);
+  else {
+    const p = S.track.pose(t.near);
+    el('rect', { x: p.x - 1, y: p.y - 5, width: 2, height: 10, rx: 0.5, fill: 'rgba(0,85,191,.5)', transform: `rotate(${p.h} ${p.x} ${p.y})` }, H);
+    if (spec.kind === 'signal') {
+      const travel = p.h + (t.dir > 0 ? 0 : 180), a = (travel - 90) * Math.PI / 180;
+      el('circle', { cx: p.x + 7 * Math.cos(a), cy: p.y + 7 * Math.sin(a), r: 2.4, fill: 'rgba(0,85,191,.35)', stroke: '#0055bf', 'stroke-width': 0.5 }, H);
+      const d = S.track.offset({ ...t.near, dir: t.dir }, t.dir * SIGNAL_DET_OFFSET, () => 0), dp = S.track.pose(d);
+      el('rect', { x: dp.x - 0.9, y: dp.y - 4.6, width: 1.8, height: 9.2, rx: 0.5, fill: 'rgba(0,85,191,.25)', stroke: '#0055bf', 'stroke-width': 0.3, 'stroke-dasharray': '0.8 0.6', transform: `rotate(${dp.h} ${dp.x} ${dp.y})` }, H);
+    }
+  }
 }
 
 function sideRun(side) {
@@ -881,20 +1174,31 @@ function targetConn() {
   return null;
 }
 
+// Refuse a change that makes track overlap: undo it and say which pieces are in the way.
+function refuseIfClash(ids, undoFn) {
+  const set = ids instanceof Set ? ids : new Set(ids);
+  const hits = new Set();
+  for (const id of set) for (const o of S.track.clashes(id)) if (!set.has(o)) hits.add(o);
+  if (!hits.size) return false;
+  undoFn();
+  S.track.rebuild();
+  S.flash = { ids: hits, until: performance.now() + 1500 };
+  toast('That would overlap other track (flashed red), so it was not placed. Real track pieces can only meet at their ends, or cross at a crossing piece.', 'warn');
+  setTimeout(() => renderTrack(), 1600);
+  return true;
+}
+
 function addPiece(t, m) {
   snapshot();
   let pc;
-  const target = targetConn();
+  const target = targetConn() || (S.layout.pieces.length ? S.track.openConns()[0] : null);
   if (target) {
     pc = S.track.add(t, m, 0, target);
     pc.att = { k: 0, x: target.x, y: target.y, h: target.h };
-  } else if (!S.layout.pieces.length || !S.track.openConns().length) {
-    pc = S.track.addFree(t, Math.round(view.cx / 8) * 8, Math.round(view.cy / 8) * 8, 0, m);
   } else {
-    const c = S.track.openConns()[0];
-    pc = S.track.add(t, m, 0, c);
-    pc.att = { k: 0, x: c.x, y: c.y, h: c.h };
+    pc = S.track.addFree(t, Math.round(view.cx / 8) * 8, Math.round(view.cy / 8) * 8, 0, m);
   }
+  if (refuseIfClash([pc.id], () => { S.undo.pop(); S.track.remove(pc.id); })) { renderAll(); return; }
   selectNext(pc);
   changed(); renderAll();
 }
@@ -904,15 +1208,18 @@ function selectNext(pc) {
   const def = PIECES[pc.t];
   const order = def.conns.map((_, k) => k).filter((k) => k !== (pc.att?.k ?? 0));
   const k = order.find((k) => !S.track.link.has(`${pc.id}:${k}`));
-  S.sel.conn = k !== undefined ? `${pc.id}:${k}` : (S.track.openConns()[0] ? `${S.track.openConns()[0].id}:${S.track.openConns()[0].k}` : null);
+  const open = S.track.openConns();
+  S.sel.conn = k !== undefined ? `${pc.id}:${k}` : (open[0] ? `${open[0].id}:${open[0].k}` : null);
 }
 
 function replaceSelected(fn) {
   const pc = S.track.piece(S.sel.piece);
   if (!pc) return;
+  const before = { ...pc };
   snapshot();
   fn(pc);
   S.track.rebuild();
+  if (refuseIfClash([pc.id], () => { S.undo.pop(); Object.assign(pc, before); })) { renderAll(); return; }
   selectNext(pc);
   changed(); renderAll();
 }
@@ -927,7 +1234,7 @@ function flipSelected() {
 function turnSelected() {
   replaceSelected((pc) => {
     const n = PIECES[pc.t].conns.length;
-    if (pc.att) { pc.att.k = (pc.att.k + 1) % n; Object.assign(pc, placeAt(pc.t, pc.m, pc.att.k, pc.att)); }
+    if (pc.att) { pc.att = { ...pc.att, k: (pc.att.k + 1) % n }; Object.assign(pc, placeAt(pc.t, pc.m, pc.att.k, pc.att)); }
     else pc.r = (pc.r + 180) % 360;
   });
 }
@@ -938,14 +1245,18 @@ function rotateGroup() {
   snapshot();
   const ids = S.track.component(pc.id);
   const group = S.layout.pieces.filter((p) => ids.has(p.id));
+  const saved = group.map((p) => ({ p, x: p.x, y: p.y, r: p.r, att: p.att }));
+  const savedMods = S.layout.modules.map((m) => ({ m, x: m.x, y: m.y }));
   const cx = group.reduce((a, p) => a + p.x, 0) / group.length, cy = group.reduce((a, p) => a + p.y, 0) / group.length;
   const a = 22.5 * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
   for (const p of group) {
     const dx = p.x - cx, dy = p.y - cy;
     p.x = cx + dx * c - dy * s; p.y = cy + dx * s + dy * c; p.r = (p.r + 22.5) % 360; delete p.att;
   }
-  moveAccessoriesWith(ids, (x, y) => ({ x: cx + (x - cx) * c - (y - cy) * s, y: cy + (x - cx) * s + (y - cy) * c }));
-  S.track.rebuild(); changed(); renderAll();
+  moveModulesWith(ids, (x, y) => ({ x: cx + (x - cx) * c - (y - cy) * s, y: cy + (x - cx) * s + (y - cy) * c }));
+  S.track.rebuild();
+  if (refuseIfClash(ids, () => { S.undo.pop(); for (const o of saved) Object.assign(o.p, { x: o.x, y: o.y, r: o.r, att: o.att }); for (const o of savedMods) Object.assign(o.m, { x: o.x, y: o.y }); })) { renderAll(); return; }
+  changed(); renderAll();
 }
 
 function deleteSelected() {
@@ -953,55 +1264,75 @@ function deleteSelected() {
   if (id == null) return;
   snapshot();
   S.track.remove(id);
-  // drop accessories that referenced it
   for (const m of S.layout.modules) {
-    m.sites = m.sites.filter((s) => s.center.id !== id);
+    const gone = new Set(m.detectors.filter((d) => d.at.id === id).map((d) => d.uid));
+    m.detectors = m.detectors.filter((d) => !gone.has(d.uid));
+    if (gone.has(m.nfc)) m.nfc = null;
     m.servos = m.servos.filter((s) => s.piece !== id);
-    m.chains = m.chains.map((ch) => ch.filter((h) => h.at.id !== id));
+    m.strings = m.strings.map((ch) => ch.filter((h) => (h.xing ? h.xing !== id : h.at.id !== id)));
+    for (const it of m.strings.flat()) if (gone.has(it.det)) it.det = null;
   }
   for (const t of S.layout.trains) if (t.at?.id === id) t.at = null;
-  S.layout.platforms = S.layout.platforms.filter((x) => x.at.id !== id);
-  S.layout.crossings = S.layout.crossings.filter((x) => x.at.id !== id);
-  S.sel = { piece: null, conn: S.track.openConns()[0] ? `${S.track.openConns()[0].id}:${S.track.openConns()[0].k}` : null };
+  S.layout.platformSegs = S.layout.platformSegs.filter((s) => s.piece !== id);
+  const open = S.track.openConns();
+  S.sel = { piece: null, conn: open[0] ? `${open[0].id}:${open[0].k}` : null };
   changed(); renderAll();
 }
 
-function moveAccessoriesWith(ids, fn) {
+// Modules travel with the track they are placed on.
+function moveModulesWith(ids, fn) {
   for (const m of S.layout.modules) {
-    const anchored = (m.sites[0] && ids.has(m.sites[0].center.id)) || (m.chains.flat()[0] && ids.has(m.chains.flat()[0].at.id)) || (m.servos[0] && ids.has(m.servos[0].piece));
+    const anchored = m.detectors.some((d) => ids.has(d.at.id)) || m.strings.flat().some((h) => ids.has(h.xing || h.at?.id)) || m.servos.some((s) => ids.has(s.piece));
     if (anchored) Object.assign(m, fn(m.x, m.y));
   }
 }
 
 // ---------------------------------------------------------------------------
-// pointer handling
+// pointer handling on the plan
 let drag = null;
 $('#svg').addEventListener('pointerdown', (e) => {
   const p = view.toWorld(e);
-  drag = { start: p, sx: e.clientX, sy: e.clientY, moved: false, cx: view.cx, cy: view.cy, button: e.button };
-  if (S.tab === 'track' && !S.mode && e.button === 0) {
-    const near = S.track.nearest(p.x, p.y, 4.5);
-    if (near) {
-      drag.piece = near.id;
-      drag.ids = S.track.component(near.id);
-      drag.orig = S.layout.pieces.filter((pc) => drag.ids.has(pc.id)).map((pc) => ({ pc, x: pc.x, y: pc.y }));
-      drag.mods = S.layout.modules.map((m) => ({ m, x: m.x, y: m.y }));
+  S.lastPointer = { x: e.clientX, y: e.clientY };
+  drag = { start: p, sx: e.clientX, sy: e.clientY, moved: false, cx: view.cx, cy: view.cy };
+  if (!S.mode && e.button === 0) {
+    const hit = S.tab !== 'track' && S.tab !== 'run' && (S.hits || []).find((h) => h.kind === 'module' && Math.abs(h.m.x - p.x) < 9 && Math.abs(h.m.y - p.y) < 4.5);
+    if (hit && S.tab === 'modules') {
+      drag.module = hit.m; drag.mx = hit.m.x; drag.my = hit.m.y;
+    } else if (S.tab === 'track') {
+      const near = S.track.nearest(p.x, p.y, 4.5);
+      if (near && !onPlatform(p)) {
+        drag.piece = near.id;
+        drag.ids = S.track.component(near.id);
+        drag.orig = S.layout.pieces.filter((pc) => drag.ids.has(pc.id)).map((pc) => ({ pc, x: pc.x, y: pc.y, att: pc.att }));
+      }
     }
   }
   $('#svg').setPointerCapture(e.pointerId);
 });
 
 $('#svg').addEventListener('pointermove', (e) => {
+  S.lastPointer = { x: e.clientX, y: e.clientY };
+  if (S.mode && !drag) {
+    S.hover = view.toWorld(e);
+    if (S.mode.kind === 'platform') renderScenery(); else renderPreview();
+  }
   if (!drag) return;
   if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 4) drag.moved = true;
   if (!drag.moved) return;
-  if (drag.piece != null) {
+  const p = view.toWorld(e);
+  if (drag.module) {
     if (!drag.snap) { snapshot(); drag.snap = true; }
-    const p = view.toWorld(e);
+    drag.module.x = drag.mx + (p.x - drag.start.x); drag.module.y = drag.my + (p.y - drag.start.y);
+    renderAccessories();
+  } else if (drag.piece != null) {
+    if (!drag.snap) { snapshot(); drag.snap = true; }
     const dx = p.x - drag.start.x, dy = p.y - drag.start.y;
     for (const o of drag.orig) { o.pc.x = o.x + dx; o.pc.y = o.y + dy; delete o.pc.att; }
     S.track.rebuild();
-    renderTrack(); renderHandles();
+    const hits = new Set();
+    for (const id of drag.ids) for (const o of S.track.clashes(id)) if (!drag.ids.has(o)) hits.add(o);
+    S.flash = hits.size ? { ids: new Set([...hits, ...drag.ids]), until: Infinity } : null;
+    renderScenery(); renderTrack(); renderHandles();
   } else {
     view.cx = drag.cx - (e.clientX - drag.sx) / view.scale;
     view.cy = drag.cy - (e.clientY - drag.sy) / view.scale;
@@ -1012,7 +1343,15 @@ $('#svg').addEventListener('pointermove', (e) => {
 $('#svg').addEventListener('pointerup', (e) => {
   const d = drag; drag = null;
   if (!d) return;
-  if (d.moved && d.piece != null) { snapGroup(d.ids); changed(); renderAll(); return; }
+  if (d.moved && d.module) { changed(); renderAll(); return; }
+  if (d.moved && d.piece != null) {
+    S.flash = null;
+    snapGroup(d.ids);
+    const dx = d.orig[0].pc.x - d.orig[0].x, dy = d.orig[0].pc.y - d.orig[0].y;
+    if (refuseIfClash(d.ids, () => { S.undo.pop(); for (const o of d.orig) Object.assign(o.pc, { x: o.x, y: o.y, att: o.att }); })) { renderAll(); return; }
+    moveModulesWith(d.ids, (x, y) => ({ x: x + dx, y: y + dy }));
+    changed(); renderAll(); return;
+  }
   if (d.moved) return;
   onClick(view.toWorld(e), e);
 });
@@ -1032,9 +1371,19 @@ function snapGroup(ids) {
   S.track.rebuild();
 }
 
+// Which platform (group and piece) is under a point?
+function onPlatform(p) {
+  for (const g of platformGroups(S.track, S.layout.platformSegs)) {
+    for (const seg of g.chain) {
+      if (platformStrip(seg.piece, seg.side).mid.some((q) => Math.hypot(q.x - p.x, q.y - p.y) < 3.6)) return { group: g.uid, seg };
+    }
+  }
+  return null;
+}
+
 function onClick(p, e) {
-  const m = S.mode;
-  if (m) return placeClick(p, e);
+  if (S.mode) return modeClick(p);
+  closePop();
   if (S.tab === 'track') {
     let bestC = null;
     for (const c of S.track.openConns()) {
@@ -1042,15 +1391,18 @@ function onClick(p, e) {
       if (d < 4 && (!bestC || d < bestC.d)) bestC = { c, d };
     }
     if (bestC) { S.sel.conn = `${bestC.c.id}:${bestC.c.k}`; renderHandles(); return; }
-    const hitObj = hitScenery(p);
-    if (hitObj) { S.sel.obj = hitObj; S.sel.piece = null; renderAll(); return; }
+    const pl = onPlatform(p);
+    if (pl) { openPop({ kind: 'platform', ...pl, screen: S.lastPointer }); return; }
     const near = S.track.nearest(p.x, p.y, 4.5);
     S.sel.piece = near ? near.id : null;
-    S.sel.obj = null;
+    if (near && S.track.piece(near.id).t === 'LX') { renderAll(); openPop({ kind: 'lx', piece: near.id, screen: S.lastPointer }); return; }
     renderAll();
   } else if (S.tab === 'modules') {
-    const hit = S.layout.modules.find((mm) => Math.abs(mm.x - p.x) < 9 && Math.abs(mm.y - p.y) < 4.5);
-    if (hit) { S.modSel = hit.uid; renderAll(); }
+    const hit = (S.hits || []).filter((h) => Math.hypot(h.x - p.x, h.y - p.y) < h.r).sort((a, b) => (a.kind === 'module') - (b.kind === 'module'))[0];
+    if (!hit) { renderAll(); return; }
+    S.modSel = hit.m.uid;
+    if (hit.kind === 'module') { renderAll(); return; }
+    openPop({ kind: hit.kind, m: hit.m, item: hit.ref, ref: hit.ref, screen: S.lastPointer });
   } else if (S.tab === 'run') {
     const ctl = activeCtl();
     const near = S.track.nearest(p.x, p.y, 6);
@@ -1068,73 +1420,15 @@ function onClick(p, e) {
   }
 }
 
-function setMode(m) { S.mode = m; updateHint(); }
+function setMode(m) { S.mode = m; updateHint(); renderAll(); }
 
-function hitScenery(p) {
-  for (const x of S.layout.crossings) {
-    if (!S.track.piece(x.at.id)) continue;
-    const q = S.track.pose(x.at);
-    if (Math.hypot(q.x - p.x, q.y - p.y) < 8 && Math.hypot(q.x - p.x, q.y - p.y) > 2.5) return { kind: 'crossing', uid: x.uid };
-  }
-  for (const pl of S.layout.platforms) {
-    if (!S.track.piece(pl.at.id)) continue;
-    const pts = offsetPtsSide(sceneryPath(pl.at, pl.len || 96), (pl.side || 1) * 8.4);
-    if (pts.some((q) => Math.hypot(q.x - p.x, q.y - p.y) < 3.6)) return { kind: 'platform', uid: pl.uid };
-  }
-  return null;
-}
-
-function placeClick(p) {
+function modeClick(p) {
   const m = S.mode;
-  const mod = S.layout.modules.find((x) => x.uid === m.uid);
-  if (m.kind === 'moveModule') {
-    snapshot(); mod.x = p.x; mod.y = p.y;
-  } else if (m.kind === 'placeSite') {
-    const near = S.track.nearest(p.x, p.y, 8);
-    if (!near) return toast('Click on the track.');
-    snapshot();
-    mod.sites.push({ center: { id: near.id, p: near.p, s: +near.s.toFixed(2) }, pair: m.pair, nfc: false });
-  } else if (m.kind === 'placeHead') {
-    const near = S.track.nearest(p.x, p.y, 12);
-    if (!near) return toast('Click next to the track.');
-    const pose = S.track.pose(near);
-    const hx = Math.cos(pose.h * Math.PI / 180), hy = Math.sin(pose.h * Math.PI / 180);
-    const cross = hx * (p.y - pose.y) - hy * (p.x - pose.x);   // < 0: click is left of the path direction
-    snapshot();
-    (mod.chains[m.chain] ||= []).push({ at: { id: near.id, p: near.p, s: +near.s.toFixed(2) }, dir: cross < 0 ? 1 : -1, lights: m.lights, both: !!m.both });
-  } else if (m.kind === 'linkServo' || m.kind === 'xingLights') {
-    const xing = S.layout.crossings.find((x) => S.track.piece(x.at.id) && Math.hypot(S.track.pose(x.at).x - p.x, S.track.pose(x.at).y - p.y) < 12);
-    if (m.kind === 'xingLights') {
-      if (!xing) return toast('Click a level crossing.');
-      snapshot();
-      (mod.chains[m.chain] ||= []).push({ xing: xing.uid, at: { ...xing.at } });
-    } else if (xing) {
-      snapshot();
-      mod.servos.push({ crossing: xing.uid, at: { ...xing.at }, invert: false });
-    } else {
-      const near = S.track.nearest(p.x, p.y, 8, (pc) => PIECES[pc.t].isSwitch);
-      if (!near) return toast('Click a set of points or a level crossing.');
-      snapshot();
-      mod.servos.push({ piece: near.id, invert: false });
-    }
-  } else if (m.kind === 'placePlatform' || m.kind === 'placeCrossing') {
-    const near = S.track.nearest(p.x, p.y, 14);
-    if (!near) return toast('Click on or beside the track.');
-    const pose = S.track.pose(near);
-    const hx = Math.cos(pose.h * Math.PI / 180), hy = Math.sin(pose.h * Math.PI / 180);
-    const cross = hx * (p.y - pose.y) - hy * (p.x - pose.x);
-    snapshot();
-    const at = { id: near.id, p: near.p, s: +near.s.toFixed(2) };
-    if (m.kind === 'placePlatform') {
-      const last = S.layout.platforms[S.layout.platforms.length - 1];
-      const pl = { uid: `p${Date.now().toString(36)}`, station: last?.station || 'Station', at, len: 96, side: cross > 0 ? 1 : -1, dwell: 8 };
-      S.layout.platforms.push(pl); S.sel.obj = { kind: 'platform', uid: pl.uid };
-    } else {
-      const x = { uid: `x${Date.now().toString(36)}`, name: '', at };
-      S.layout.crossings.push(x); S.sel.obj = { kind: 'crossing', uid: x.uid };
-    }
-    S.sel.piece = null;
-  } else if (m.kind === 'placeTrain') {
+  if (['platform', 'detector', 'nfc', 'signal', 'servo'].includes(m.kind)) {
+    placeDrop(m, p);
+    return;
+  }
+  if (m.kind === 'placeTrain') {
     const near = S.track.nearest(p.x, p.y, 8);
     if (!near) return toast('Click on the track.');
     const tc = S.layout.trains.find((t) => t.uid === m.uid);
@@ -1146,25 +1440,7 @@ function placeClick(p) {
     }
     activeCtl()?.placeTrain(tc.uid, pos);
     S.mode = null; changed(); S.simStale = false; renderAll();
-    return;
-  } else if (m.kind === 'addTrain') {
-    const near = S.track.nearest(p.x, p.y, 8);
-    if (!near) return toast('Click on the track.');
-    const n = S.layout.trains.length;
-    const names = ['Emerald Express', 'Cargo Runner', 'Night Mail', 'Sunrise', 'Blue Comet'];
-    const cfg = { uid: `04${Math.random().toString(16).slice(2, 14).toUpperCase()}`, name: names[n % names.length], colour: MOD_COLOURS[(n + 2) % MOD_COLOURS.length], cars: 3, speed: 34, at: { id: near.id, p: near.p, s: near.s }, dir: 1 };
-    snapshot();
-    S.layout.trains.push(cfg);
-    if (S.sim) {
-      S.sim.world.addTrain(cfg);
-      const sec = S.sim.ctl.sec.sectionAt(near.id, near.p, near.s);
-      S.sim.ctl.setOccupied(sec, S.sim.ctl.occ[sec] + 1, cfg.name);
-    }
-    S.mode = null; changed(); S.simStale = false; renderAll();
-    return;
   }
-  S.mode = null;
-  changed(); renderAll();
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1489,27 @@ function startRun() {
       ctl.on(ctlEvent);
       const sensors = new Map();
       bus.subscribe('train/module/+/sensor/+', (t, p) => { const x = t.split('/'); sensors.set(`${x[2]}:${x[4]}`, p); });
+      // BOOT button pressed on a module: offer to link it to one on the plan
+      bus.subscribe('train/module/+/btn', (t) => {
+        const id = t.split('/')[2];
+        const known = S.layout.modules.find((m) => m.mac === id || modId(m) === id);
+        if (known) { toast(`That was ${modId(known)} (its LED flashed).`); return; }
+        S.claim = id;
+        toast(`A module (${id}) pressed its BOOT button: pick which one it is on the Modules tab.`);
+        if (S.tab === 'modules') renderSide();
+      });
+      // settings follow the plan: when a module reports for duty with different settings, send them
+      bus.subscribe('train/module/+/hello', (t, p) => {
+        const id = t.split('/')[2], h = parse(p);
+        const m = S.layout.modules.find((x) => x.mac === id || modId(x) === id);
+        if (!m) return;
+        const hw = moduleHw(S.track, m);
+        const ch = Array.isArray(h.ch) ? h.ch : [];
+        if (h.ir !== hw.sensors.length || ch[0] !== hw.chainPixels[0] || ch[1] !== hw.chainPixels[1] || (h.nfc ? 1 : 0) !== (hw.nfcSite >= 0 ? 1 : 0)) {
+          bus.publish(`train/module/${id}/cmd/cfg`, hw.cfg);
+          addLog(`${modId(m)}: sent settings to match the plan`);
+        }
+      });
       S.live = { bus, ctl, sensors };
       renderAll();
     });
@@ -1296,7 +1593,7 @@ function frame(now) {
 // wiring
 document.querySelectorAll('#tabs button').forEach((b) => {
   b.onclick = () => {
-    S.tab = b.dataset.tab; S.mode = null;
+    S.tab = b.dataset.tab; S.mode = null; closePop();
     if ((S.tab === 'run' || S.tab === 'system' || S.tab === 'trains') && (!activeCtl() || S.simStale)) { startRun(); if (S.runMode === 'sim') S.running = true; }
     if (S.tab === 'system') refreshPi();
     if (S.tab === 'run') { $('#log').replaceChildren(); S.log.slice(-80).forEach((l) => { const d = document.createElement('div'); d.innerHTML = `<span class="t">${esc(l.time)}</span><span class="${l.level === 'warn' ? 'warn' : ''}">${esc(l.msg)}</span>`; $('#log').append(d); }); }
@@ -1332,7 +1629,7 @@ document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if ((e.ctrlKey || e.metaKey) && e.key === 'z') { e.preventDefault(); undo(); return; }
   if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); save(); return; }
-  if (e.key === 'Escape') { S.mode = null; updateHint(); return; }
+  if (e.key === 'Escape') { S.mode = null; S.hover = null; closePop(); renderAll(); return; }
   if (S.tab !== 'track') return;
   if (e.key === 'Delete' || e.key === 'Backspace') deleteSelected();
   else if (e.key === 'f' || e.key === 'F') flipSelected();
@@ -1362,4 +1659,5 @@ window.addEventListener('beforeunload', (e) => { if (S.dirty && S.pi) { e.preven
 
 // for debugging from the console
 window.trainCtrl = S;
+window.trainCtrlDebug = { platformSpots, platformGroups: () => platformGroups(S.track, S.layout.platformSegs) };
 void pathPoints;

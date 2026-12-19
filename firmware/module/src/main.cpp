@@ -17,6 +17,8 @@ uint32_t lastStatus = 0;
 bool rebootPending = false;
 uint32_t rebootAt = 0;
 bool otaReportDue = false;
+uint32_t buttonDownAt = 0;
+bool buttonReported = false;
 
 void replyCfg(bool ok, bool reboot, const char *err = nullptr) {
   JsonDocument d;
@@ -105,6 +107,7 @@ void setup() {
   rfid::begin();
   radio::begin(onCommand, fillHello);
   otaReportDue = true;
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
 }
 
 void loop() {
@@ -124,6 +127,21 @@ void loop() {
   if (rebootPending && (int32_t)(now - rebootAt) >= 0) ESP.restart();
   if (otaReportDue && radio::paired()) { otaReportDue = false; ota::reportLastResult(); }
   ota::poll();
+
+  // BOOT button: tell the host which module this is, and flash so you can see it was heard
+  if (digitalRead(PIN_BUTTON) == LOW) {
+    if (!buttonDownAt) buttonDownAt = now;
+    if (!buttonReported && now - buttonDownAt > 60) {
+      buttonReported = true;
+      JsonDocument d;
+      d["t"] = "btn";
+      radio::send(d);
+      signals::ident(1500);
+    }
+  } else {
+    buttonDownAt = 0;
+    buttonReported = false;
+  }
 
   // Yield; the radio itself sleeps between listen windows (modem sleep).
   delay(2);

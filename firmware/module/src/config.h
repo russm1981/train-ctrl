@@ -32,6 +32,9 @@ constexpr int PIN_BOOST_EN = 10;             // D10
 // I2C (STEMMA QT): MAX17048 fuel gauge onboard, optional PCA9685 expansion
 constexpr int PIN_SDA = 3;
 constexpr int PIN_SCL = 4;
+
+// BOOT button on the Feather: pressed at run time it tells the host "this is me" for pairing
+constexpr int PIN_BUTTON = 0;
 constexpr uint8_t PCA9685_ADDR = 0x40;
 
 // Feather onboard NeoPixel (used for "ident")
