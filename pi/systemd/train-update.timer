@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for train-ctrl updates every night
+
+[Timer]
+OnCalendar=*-*-* 03:17
+RandomizedDelaySec=40min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

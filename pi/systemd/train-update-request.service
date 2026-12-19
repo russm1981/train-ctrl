@@ -1,0 +1,6 @@
+[Unit]
+Description=train-ctrl updater (requested from the web UI)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/train-ctrl/current/pi/train_update.py request

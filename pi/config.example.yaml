@@ -1,0 +1,16 @@
+# /etc/train-ctrl/config.yaml
+# GitHub repository that releases come from.
+repo: russm1981/train-ctrl
+# Needed only while the repository is private: a fine-grained token with read-only
+# "Contents" access to train-ctrl. Leave empty for a public repository.
+github_token: ""
+# Install new releases automatically each night (03:17 + up to 40 min). Off = check only.
+auto_update: true
+# Your home Wi-Fi. Modules and the bridge join it for a few seconds to download a firmware
+# update from the Pi, then go back to ESP-NOW. It is sent to them only when you start an update.
+wifi:
+  ssid: ""
+  password: ""
+# Leave empty to use the Pi's current address.
+pi_address: ""
+web_port: 80

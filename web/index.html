@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>train-ctrl</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo"></span>train-ctrl</div>
+  <input id="layoutName" class="name" title="Layout name">
+  <nav class="tabs" id="tabs">
+    <button data-tab="track" class="on">Track</button>
+    <button data-tab="modules">Modules</button>
+    <button data-tab="run">Run</button>
+    <button data-tab="system">System</button>
+  </nav>
+  <div class="right">
+    <span id="modeBadge" class="badge">Simulation</span>
+    <span id="saveState" class="muted"></span>
+    <button id="saveBtn" class="btn">Save</button>
+    <div class="menu">
+      <button class="btn ghost" id="fileBtn">File ▾</button>
+      <div class="menu-list" id="fileMenu">
+        <button data-act="new">New empty layout</button>
+        <button data-act="tpl-passingLoop">Example: oval with passing loop</button>
+        <button data-act="tpl-simpleOval">Example: simple oval</button>
+        <hr>
+        <button data-act="export">Export layout (.json)</button>
+        <button data-act="import">Import layout…</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <aside id="side" class="side"></aside>
+  <section class="stage">
+    <svg id="svg" class="canvas" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <pattern id="grid16" width="16" height="16" patternUnits="userSpaceOnUse">
+          <path d="M16 0H0V16" fill="none" stroke="var(--grid)" stroke-width="0.25"/>
+        </pattern>
+      </defs>
+      <g id="world">
+        <rect id="gridRect" fill="url(#grid16)"/>
+        <g id="lSections"></g>
+        <g id="lTrack"></g>
+        <g id="lCables"></g>
+        <g id="lAcc"></g>
+        <g id="lTrains"></g>
+        <g id="lHandles"></g>
+      </g>
+    </svg>
+    <div class="hud">
+      <div id="hint" class="hint"></div>
+      <div class="zoom">
+        <button id="zoomIn" title="Zoom in">+</button>
+        <button id="zoomOut" title="Zoom out">−</button>
+        <button id="zoomFit" title="Fit layout">⤢</button>
+      </div>
+    </div>
+    <div id="log" class="log hidden"></div>
+  </section>
+</main>
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,83 @@
+name: build
+
+# Every push builds the firmware and checks the web/Pi code.
+# Pushing a tag like v0.3.0 also publishes a release that Pis pick up automatically.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="$(cat VERSION)-dev.${GITHUB_SHA::7}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('firmware/*/platformio.ini') }}
+
+      - name: Build firmware
+        env:
+          PLATFORMIO_BUILD_FLAGS: -DFW_VERSION=\"${{ steps.v.outputs.version }}\"
+        run: |
+          pip install -q platformio
+          pio run -d firmware/module
+          pio run -d firmware/bridge
+
+      - name: Test track geometry and simulation
+        run: node tests/sim.test.mjs
+
+      - name: Check Python
+        run: python -m py_compile pi/*.py
+
+      - name: Package
+        run: |
+          V=${{ steps.v.outputs.version }}
+          mkdir -p dist/pkg/firmware
+          cp -r pi web dist/pkg/
+          cp firmware/module/.pio/build/module/firmware.bin dist/pkg/firmware/module.bin
+          cp firmware/bridge/.pio/build/bridge/firmware.bin dist/pkg/firmware/bridge.bin
+          echo "$V" > dist/pkg/VERSION
+          python - <<PY
+          import hashlib, json, pathlib
+          fw = pathlib.Path("dist/pkg/firmware")
+          m = {k: {"version": "$V", "file": f"{k}.bin", "md5": hashlib.md5((fw / f"{k}.bin").read_bytes()).hexdigest()} for k in ("module", "bridge")}
+          (fw / "manifest.json").write_text(json.dumps(m, indent=1))
+          PY
+          tar -C dist/pkg -czf dist/train-ctrl.tar.gz .
+          (cd dist && sha256sum train-ctrl.tar.gz > train-ctrl.tar.gz.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: train-ctrl-${{ steps.v.outputs.version }}
+          path: dist/train-ctrl.tar.gz*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/train-ctrl.tar.gz
+            dist/train-ctrl.tar.gz.sha256
+            dist/pkg/firmware/module.bin
+            dist/pkg/firmware/bridge.bin
+          generate_release_notes: true

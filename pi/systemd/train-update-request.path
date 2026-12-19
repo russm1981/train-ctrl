@@ -1,0 +1,8 @@
+[Unit]
+Description=Run the train-ctrl updater when the web UI asks
+
+[Path]
+PathExists=/var/lib/train-ctrl/update-request
+
+[Install]
+WantedBy=multi-user.target

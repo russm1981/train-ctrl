@@ -1,0 +1,8 @@
+[Unit]
+Description=train-ctrl updater (daily check)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/train-ctrl/current/pi/train_update.py auto

@@ -1,0 +1,15 @@
+[Unit]
+Description=train-ctrl relay (ESP-NOW bridge <-> MQTT)
+After=network-online.target mosquitto.service
+Wants=mosquitto.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/train-ctrl/current/pi/train_relay.py --port /dev/serial0 --baud 460800
+Restart=always
+RestartSec=3
+User=train
+Group=train
+SupplementaryGroups=dialout
+
+[Install]
+WantedBy=multi-user.target

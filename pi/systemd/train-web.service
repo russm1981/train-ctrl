@@ -1,0 +1,14 @@
+[Unit]
+Description=train-ctrl web interface
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/train-ctrl/current/pi/train_web.py --port 80
+Restart=always
+RestartSec=3
+User=train
+Group=train
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
