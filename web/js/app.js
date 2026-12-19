@@ -144,8 +144,9 @@ function renderAccessories() {
     if (selected) {
       for (const run of cableRuns(S.track, m, hw)) {
         const long = run.cm > 50;
-        el('line', { x1: m.x, y1: m.y, x2: run.x, y2: run.y, stroke: long ? '#d01012' : col, 'stroke-width': 0.5, 'stroke-dasharray': '1.5 1.2' }, C);
-        const t = el('text', { x: (m.x + run.x) / 2, y: (m.y + run.y) / 2, class: 'label small', fill: long ? '#d01012' : '#1f2328' }, C);
+        const x0 = run.x0 ?? m.x, y0 = run.y0 ?? m.y;
+        el('line', { x1: x0, y1: y0, x2: run.x, y2: run.y, stroke: long ? '#d01012' : col, 'stroke-width': run.kind === 'signal' ? 0.7 : 0.5, 'stroke-dasharray': run.kind === 'signal' ? '3 1' : '1.5 1.2' }, C);
+        const t = el('text', { x: (x0 + run.x) / 2, y: (y0 + run.y) / 2, class: 'label small', fill: long ? '#d01012' : '#1f2328' }, C);
         t.textContent = `${Math.round(run.cm)} cm`;
       }
     }
@@ -179,8 +180,11 @@ function renderAccessories() {
     for (const h of hw.heads) {
       const p = S.track.pose(h.head.at);
       const travel = p.h + (h.head.dir > 0 ? 0 : 180);
-      const a = (travel - 90) * Math.PI / 180;           // left of the direction of travel
-      const x = p.x + 7 * Math.cos(a), y = p.y + 7 * Math.sin(a);
+      const postTravel = p.h + (h.postDir > 0 ? 0 : 180);
+      const a = (postTravel - 90) * Math.PI / 180;       // the post stands left of its main direction
+      const along = h.twin === null ? 0 : (h.twin === 0 ? -0.8 : 0.8);   // each head extends away from its own direction, so twins sit back to back
+      const t0 = postTravel * Math.PI / 180;
+      const x = p.x + 7 * Math.cos(a) + along * Math.cos(t0), y = p.y + 7 * Math.sin(a) + along * Math.sin(t0);
       const n = h.head.lights, aspect = headAspect(m, h);
       const order = n === 2 ? ['R', 'G'] : ['R', 'A', 'G'];
       const hg = el('g', { transform: `translate(${x} ${y}) rotate(${travel + 90})` }, g);
@@ -192,6 +196,10 @@ function renderAccessories() {
       });
       // arrow showing which direction the signal applies to
       el('path', { d: 'M-1.2,6.2 L0,4.6 L1.2,6.2', fill: 'none', stroke: col, 'stroke-width': 0.4 }, hg);
+      if (S.tab === 'modules' && selected && h.twin !== 1) {
+        const lb = el('text', { x: x + 4 * Math.cos(a), y: y + 4 * Math.sin(a) + 1, class: 'label small', 'text-anchor': 'middle' }, g);
+        lb.textContent = `${h.chain + 1}.${h.pos + 1}`;
+      }
     }
     // module box
     const mg = el('g', { transform: `translate(${m.x} ${m.y})`, class: 'module-box', 'data-uid': m.uid }, L);
@@ -257,7 +265,7 @@ function updateHint() {
   const m = S.mode;
   let h = '';
   if (m?.kind === 'placeSite') h = `Click the track to place a ${m.pair ? 'sensor pair (direction and speed)' : 'single sensor'}. Esc to cancel.`;
-  else if (m?.kind === 'placeHead') h = 'Click beside the track: the signal goes on that side and faces trains that keep it on their left. Esc to cancel.';
+  else if (m?.kind === 'placeHead') h = `Click beside the track: the signal goes on that side and faces trains that keep it on their left${m.both ? ', with a second head facing the other way' : ''}. It joins the end of chain ${m.chain + 1}. Esc to cancel.`;
   else if (m?.kind === 'linkServo') h = 'Click a set of points to drive with this servo. Esc to cancel.';
   else if (m?.kind === 'moveModule') h = 'Click where the module sits on the layout. Esc to cancel.';
   else if (m?.kind === 'addTrain') h = 'Click the track to put a train there (it faces along the track). Esc to cancel.';
@@ -382,12 +390,21 @@ function sideModules(side) {
       btnRow([['+ Link points', () => setMode({ kind: 'linkServo', uid: m.uid })]]);
 
       [0, 1].forEach((c) => {
-        sec(`Signal chain ${c + 1} (${hw.chainPixels[c]} pixels)`);
-        (m.chains[c] || []).forEach((h, i) => item(`${h.lights}-light signal`, [
-          ['Flip', () => { snapshot(); h.dir = -h.dir; changed(); renderAll(); }],
-          ['✕', () => { snapshot(); m.chains[c].splice(i, 1); changed(); renderAll(); }, 'btn small red'],
+        sec(`Signal chain ${c + 1} · ${hw.chainPixels[c]} of 16 pixels · wired module → ${c + 1}.1 → ${c + 1}.2 …`);
+        const ch = m.chains[c] || [];
+        ch.forEach((h, i) => item(`<b>${c + 1}.${i + 1}</b> ${h.lights}-light · ${h.both ? 'both ways' : 'one way'} <span class="muted">(${h.lights * (h.both ? 2 : 1)} px)</span>`, [
+          ['Facing', () => { snapshot(); cycleFacing(h); changed(); renderAll(); }],
+          ['▲', () => { if (i > 0) { snapshot(); [ch[i - 1], ch[i]] = [ch[i], ch[i - 1]]; changed(); renderAll(); } }],
+          ['▼', () => { if (i < ch.length - 1) { snapshot(); [ch[i + 1], ch[i]] = [ch[i], ch[i + 1]]; changed(); renderAll(); } }],
+          [`→${2 - c}`, () => { snapshot(); ch.splice(i, 1); (m.chains[1 - c] ||= []).push(h); changed(); renderAll(); }],
+          ['✕', () => { snapshot(); ch.splice(i, 1); changed(); renderAll(); }, 'btn small red'],
         ]));
-        btnRow([['+ 3-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3 })], ['+ 2-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2 })]]);
+        btnRow([
+          ['+ 3-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3 })],
+          ['+ 2-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2 })],
+          ['+ 3-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3, both: true })],
+          ['+ 2-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2, both: true })],
+        ]);
       });
 
       for (const w of hw.warnings) html(card, `<div class="warnbox">${esc(w)}</div>`);
@@ -404,6 +421,13 @@ function sideModules(side) {
     side.append(card);
   }
   if (!S.layout.modules.length) html(side, '<p class="muted">Add a module, place it next to the track, then give it sensors, point servos and signals. Each module has 4 IR inputs, 1 NFC reader, 2 servo outputs and 2 signal chains.</p>');
+}
+
+// one way -> the other way -> both ways (a back-to-back pair) -> one way ...
+function cycleFacing(h) {
+  if (h.both) { h.both = false; }
+  else if (h.flipped) { h.both = true; h.flipped = false; h.dir = -h.dir; }
+  else { h.dir = -h.dir; h.flipped = true; }
 }
 
 function discoveredModules() {
@@ -773,7 +797,7 @@ function placeClick(p) {
     const hx = Math.cos(pose.h * Math.PI / 180), hy = Math.sin(pose.h * Math.PI / 180);
     const cross = hx * (p.y - pose.y) - hy * (p.x - pose.x);   // < 0: click is left of the path direction
     snapshot();
-    mod.chains[m.chain].push({ at: { id: near.id, p: near.p, s: +near.s.toFixed(2) }, dir: cross < 0 ? 1 : -1, lights: m.lights });
+    (mod.chains[m.chain] ||= []).push({ at: { id: near.id, p: near.p, s: +near.s.toFixed(2) }, dir: cross < 0 ? 1 : -1, lights: m.lights, both: !!m.both });
   } else if (m.kind === 'linkServo') {
     const near = S.track.nearest(p.x, p.y, 8, (pc) => PIECES[pc.t].isSwitch);
     if (!near) return toast('Click a set of points.');

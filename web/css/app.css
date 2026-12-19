@@ -87,9 +87,9 @@ a { color: var(--accent2); }
 .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
 .field { display: flex; flex-direction: column; gap: 3px; margin: 6px 0; font-size: 12px; color: var(--muted); }
 .field input, .field select { padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: #fff; }
-.item { display: flex; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+.item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
 .item:last-child { border-bottom: 0; }
-.item .grow { flex: 1; }
+.item .grow { flex: 1 1 150px; }
 .warnbox { background: #fff4e5; color: var(--warn); border-radius: 6px; padding: 6px 8px; font-size: 12px; margin: 6px 0; }
 .okbox { background: #e8f5ec; color: var(--ok); border-radius: 6px; padding: 6px 8px; font-size: 12px; margin: 6px 0; }
 .train-card .bar { height: 6px; border-radius: 3px; background: #e4e6e1; overflow: hidden; margin-top: 4px; }

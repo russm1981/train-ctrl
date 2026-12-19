@@ -75,7 +75,7 @@ export function passingLoop() {
       uid: 'm3', name: 'far-side', mac: '', x: 122, y: 68,
       sites: [{ center: pos(bottom[6], 8), pair: true, nfc: true }],
       servos: [],
-      chains: [[sig(bottom[5], 14)], []],
+      chains: [[{ ...sig(bottom[5], 14), both: true }], []],
     },
   ];
   layout.trains = [

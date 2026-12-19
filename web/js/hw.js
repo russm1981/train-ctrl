@@ -23,9 +23,18 @@ export function moduleHw(track, mod) {
   }
   const nfcSite = sites.findIndex((s) => s.nfc);
   const heads = [], chainPixels = [];
+  // Signals are daisy-chained: pixel offsets follow the order along the chain.
+  // A signal facing both ways is two heads back to back on one post, wired one after the other.
   (mod.chains || [[], []]).forEach((chain, c) => {
     let off = 0;
-    for (const h of chain) { heads.push({ chain: c, offset: off, head: h }); off += h.lights; }
+    chain.forEach((h, pos) => {
+      heads.push({ chain: c, offset: off, pos, twin: h.both ? 0 : null, head: h, postDir: h.dir });
+      off += h.lights;
+      if (h.both) {
+        heads.push({ chain: c, offset: off, pos, twin: 1, head: { ...h, dir: -h.dir }, postDir: h.dir });
+        off += h.lights;
+      }
+    });
     chainPixels[c] = off;
   });
   while (chainPixels.length < 2) chainPixels.push(0);
@@ -63,6 +72,14 @@ export function cableRuns(track, mod, hw) {
     const pc = track.piece(sv.piece);
     if (pc) add('servo', track.pose({ id: pc.id, p: 0, s: 6 }), `Servo ${i + 1}`);
   });
-  hw.heads.forEach((h) => add('signal', track.pose(h.head.at), `Chain ${h.chain + 1}`));
+  // signal leads run module -> first signal -> next signal ... along each chain
+  (mod.chains || []).forEach((chain, c) => {
+    let prev = from;
+    chain.forEach((h, i) => {
+      const q = track.pose(h.at);
+      runs.push({ kind: 'signal', x0: prev.x, y0: prev.y, x: q.x, y: q.y, cm: Math.hypot(q.x - prev.x, q.y - prev.y) * STUD_CM, label: `Chain ${c + 1}.${i + 1}` });
+      prev = q;
+    });
+  });
   return runs;
 }
