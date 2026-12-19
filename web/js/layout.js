@@ -5,7 +5,7 @@ export const LINK_TOL = 0.35;      // studs
 export const LINK_ANGLE_TOL = 2;   // degrees
 
 export function emptyLayout() {
-  return { version: 1, name: 'My layout', pieces: [], modules: [], trains: [], nextId: 1 };
+  return { version: 2, name: 'My layout', pieces: [], modules: [], trains: [], platforms: [], crossings: [], nextId: 1 };
 }
 
 export class Track {

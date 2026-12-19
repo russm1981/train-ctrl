@@ -74,13 +74,18 @@ export function passingLoop() {
     {
       uid: 'm3', name: 'far-side', mac: '', x: 122, y: 68,
       sites: [{ center: pos(bottom[6], 8), pair: true, nfc: true }],
-      servos: [],
-      chains: [[{ ...sig(bottom[5], 14), both: true }], []],
+      servos: [{ crossing: 'x1', at: pos(bottom[9], 8), invert: false }],
+      chains: [[{ ...sig(bottom[5], 14), both: true }], [{ xing: 'x1', at: pos(bottom[9], 8) }]],
     },
   ];
+  layout.platforms = [
+    { uid: 'p1', station: 'Westbrook', at: pos(top[4], 16), len: 96, side: 1, dwell: 8 },
+    { uid: 'p2', station: 'Westbrook', at: pos(siding[2], 16), len: 96, side: -1, dwell: 8 },
+  ];
+  layout.crossings = [{ uid: 'x1', name: 'Mill Lane', at: pos(bottom[9], 8) }];
   layout.trains = [
-    { uid: '04A1B2C3D4E580', name: 'Crocodile', colour: '#c0392b', cars: 3, speed: 32, at: pos(bottom[13], 14), dir: 1 },
-    { uid: '04F6E5D4C3B280', name: 'Horizon Express', colour: '#2471a3', cars: 3, speed: 38, at: pos(top[7], 4), dir: 1 },
+    { uid: 't1', tag: '04A1B2C3D4E580', name: 'Crocodile', type: 'electric', carType: 'wagon', colour: '#3c7a3a', cars: 3, speed: 36, at: pos(bottom[13], 14), dir: 1, hub: '', mode: 'auto', cruise: 75, stations: false, port: 'A' },
+    { uid: 't2', tag: '04F6E5D4C3B280', name: 'Horizon Express', type: 'highspeed', carType: 'coach', colour: '#c0392b', cars: 3, speed: 40, at: pos(top[6], 10), dir: 1, hub: '', mode: 'auto', cruise: 80, stations: true, port: 'A' },
   ];
   return layout;
 }

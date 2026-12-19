@@ -174,6 +174,7 @@ class Server(ThreadingHTTPServer):
             "mqtt_ws": f"ws://{host}:9001",
             "update": update,
             "firmware": {k: v for k, v in manifest.items() if k in ("module", "bridge")},
+            "reboot_needed": (self.state / "reboot-needed").read_text().strip() if (self.state / "reboot-needed").exists() else "",
         }
 
 

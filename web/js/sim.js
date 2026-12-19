@@ -11,6 +11,10 @@ const ACCEL = 14, DECEL = 22;   // studs/s^2
 export const trainLength = (cars) => cars * CAR_LEN + (cars - 1) * CAR_GAP;
 
 // ---------------------------------------------------------------------------
+export const hubAddr = (cfg, sim) => cfg.hub || (sim ? `sim-${cfg.uid}` : '');
+export const tagOf = (cfg, sim) => cfg.tag || (sim ? `SIM${String(cfg.uid).toUpperCase()}` : '');
+const STALL = 15;          // % power below which a LEGO train motor doesn't move the train
+
 export class SimWorld {
   constructor(track, layout) {
     this.track = track;
@@ -18,13 +22,32 @@ export class SimWorld {
     this.switches = new Map();
     for (const pc of layout.pieces) if (PIECES[pc.t].isSwitch) this.switches.set(pc.id, pc.st || 0);
     this.states = (id) => this.switches.get(id) || 0;
+    this.crossings = new Map((layout.crossings || []).map((x) => [x.uid, 0]));   // 0 open, 1 barriers down
     this.trains = [];
     this.modules = [];
     this.time = 0;
     this.listeners = [];
+    this.spareHubs = ['sim-hub-a1', 'sim-hub-b2', 'sim-hub-c3'];
   }
   on(fn) { this.listeners.push(fn); }
   emit(ev) { for (const fn of this.listeners) fn(ev); }
+
+  // Simulated Powered Up hubs on the same topics as the Pi's hub service.
+  attachBus(bus) {
+    this.bus = bus;
+    bus.subscribe('train/hub/+/cmd/power', (t, p) => {
+      const addr = t.split('/')[2], m = parse(p);
+      for (const tr of this.trains) if (hubAddr(tr.cfg, true) === addr) { tr.power = +m.p || 0; tr.cmdAt = this.time; }
+    });
+    bus.subscribe('train/hubs/cmd/scan', () => {
+      const used = new Set(this.layout.trains.map((t) => t.hub));
+      setTimeout(() => {
+        for (const a of this.spareHubs.filter((h) => !used.has(h))) {
+          bus.publish('train/hubs/found', { addr: a, name: 'Train Hub', kind: 'City hub 88009', rssi: -60 - Math.round(Math.random() * 20) });
+        }
+      }, 900);
+    });
+  }
 
   addTrain(cfg) {
     const t = new SimTrain(this, cfg);
@@ -37,7 +60,7 @@ export class SimWorld {
   signalsOn(id, p) {
     const out = [];
     for (const m of this.modules) for (const h of m.hw.heads) {
-      if (h.head.at.id === id && h.head.at.p === p) out.push({ s: h.head.at.s, dir: h.head.dir, aspect: m.aspectOf(h) });
+      if (h.head.at.id === id && h.head.at.p === p) out.push({ s: h.head.at.s, dir: h.head.dir, aspect: m.aspectOf(h), key: `${m.id}:${h.chain}:${h.offset}` });
     }
     return out;
   }
@@ -50,9 +73,8 @@ export class SimWorld {
   tagNear(pos, r = 3) {
     const q = this.track.pose(pos);
     for (const t of this.trains) {
-      if (!t.cfg.uid) continue;
       const g = t.tagPose();
-      if (g && Math.hypot(g.x - q.x, g.y - q.y) < r) return t.cfg.uid;
+      if (g && Math.hypot(g.x - q.x, g.y - q.y) < r) return tagOf(t.cfg, true);
     }
     return null;
   }
@@ -60,34 +82,60 @@ export class SimWorld {
   step(dt) {
     this.time += dt;
     for (const t of this.trains) t.step(dt);
+    this.checkCollisions();
     for (const m of this.modules) m.tick(this.time);
+    if (this.bus && this.time - (this.lastHubSt || -99) > 10) {
+      this.lastHubSt = this.time;
+      for (const t of this.trains) this.bus.publish(`train/hub/${hubAddr(t.cfg, true)}/state`, { connected: 1, bat: Math.round(t.bat), rssi: -58 }, true);
+    }
+  }
+
+  checkCollisions() {
+    for (let i = 0; i < this.trains.length; i++) for (let j = i + 1; j < this.trains.length; j++) {
+      const a = this.trains[i], b = this.trains[j];
+      if (a.crashed && b.crashed) continue;
+      for (const p of a._cars.flat()) for (const q of b._cars.flat()) {
+        if (p.id === q.id && p.p === q.p && p.lo < q.hi && q.lo < p.hi) {
+          a.crashed = b.crashed = true; a.v = b.v = 0;
+          this.emit({ type: 'collision', a: a.cfg.name, b: b.cfg.name });
+          return;
+        }
+      }
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
+// A train as the hub drives it: power in, motion out. It does not look at signals itself.
 export class SimTrain {
   constructor(world, cfg) {
     this.world = world;
     this.cfg = cfg;
     this.len = trainLength(cfg.cars || 3);
     this.v = 0;
-    this.throttle = 1;
-    this.running = true;
-    this.waitUntil = 0;
-    this.status = '';
-    this.placeAt({ ...cfg.at, dir: cfg.dir || 1 });
+    this.power = 0;
+    this.cmdAt = 0;
+    this.fwd = 1;                  // +1: head of the history is the loco's front
+    this.bat = 85 + Math.random() * 10;
+    this.bias = 0.92 + Math.random() * 0.16;    // real top speed differs from the nominal one
+    this.crashed = false;
+    this.placeAt({ ...(cfg.at || { id: world.layout.pieces[0].id, p: 0, s: 1 }), dir: cfg.dir || 1 });
   }
 
   get track() { return this.world.track; }
+  get status() {
+    if (this.crashed) return 'collided';
+    if (Math.abs(this.power) < STALL) return this.v > 0.5 ? 'braking' : 'stopped';
+    return 'moving';
+  }
 
-  // Build the body history by walking backwards from the head.
   placeAt(head) {
     this.head = { ...head };
     const back = this.track.route({ ...head, dir: -head.dir }, this.len + 4, this.world.states);
     this.hist = back.spans.map((sp) => ({ id: sp.id, p: sp.p, dir: -sp.dir, a: sp.s1, b: sp.s0 }));
+    this._cars = this.carRanges();
   }
 
-  // Track ranges covered by each car: [{id,p,lo,hi}] per car.
   carRanges() {
     const cars = [];
     const n = this.cfg.cars || 3;
@@ -117,11 +165,8 @@ export class SimTrain {
     return false;
   }
 
-  // The NFC tag sits under the middle of the first car.
-  tagPose() {
-    const r = this.poseAtDist(CAR_LEN / 2);
-    return r;
-  }
+  // the NFC tag sits under the middle of the loco
+  tagPose() { return this.poseAtDist(this.fwd > 0 ? CAR_LEN / 2 : this.len - CAR_LEN / 2); }
 
   poseAtDist(d) {
     let cum = 0;
@@ -133,7 +178,7 @@ export class SimTrain {
     return null;
   }
 
-  // Polylines for drawing, one per car.
+  // Polylines for drawing, one per car; index of the loco car.
   carPolylines() {
     const out = [];
     const n = this.cfg.cars || 3;
@@ -147,50 +192,21 @@ export class SimTrain {
     }
     return out;
   }
-
-  // Distance to the next thing the train must obey: red signal, amber signal, dead end.
-  lookAhead() {
-    const look = Math.max(60, (this.v * this.v) / (2 * DECEL) + 40);
-    const r = this.track.route(this.head, look, this.world.states);
-    let stopAt = Infinity, limit = 1, reason = '';
-    for (const sp of r.spans) {
-      const lo = Math.min(sp.s0, sp.s1), hi = Math.max(sp.s0, sp.s1);
-      const sigs = this.world.signalsOn(sp.id, sp.p)
-        .filter((g) => g.dir === sp.dir && g.s >= lo && g.s <= hi)
-        .map((g) => ({ ...g, d: sp.d0 + Math.abs(g.s - sp.s0) }))
-        .filter((g) => g.d > 0.8)
-        .sort((a, b) => a.d - b.d);
-      if (sigs.length) {
-        const g = sigs[0];
-        if (g.aspect === 'R' || g.aspect === 'X') { stopAt = g.d - 2; reason = 'red signal'; }
-        else if (g.aspect === 'A') { limit = 0.55; reason = 'caution'; }
-        return { stopAt, limit, reason };
-      }
-    }
-    if (r.end === 'dead') { stopAt = r.dist - 1.5; reason = 'buffer stop'; }
-    return { stopAt, limit, reason };
-  }
+  get locoIndex() { return this.fwd > 0 ? 0 : (this.cfg.cars || 3) - 1; }
 
   step(dt) {
     const t = this.world.time;
-    this._cars = this.carRanges();
-    if (!this.running) { this.v = Math.max(0, this.v - DECEL * dt); this.status = 'stopped'; }
-    const la = this.lookAhead();
-    const vmax = (this.cfg.speed || 30) * this.throttle * la.limit;
-    const allowed = Math.sqrt(2 * DECEL * Math.max(0, la.stopAt));
-    let target = this.running ? Math.min(vmax, allowed) : 0;
-    if (t < this.waitUntil) target = 0;
+    // like the Pi's hub service: no command for 5 s means the controller has gone, so stop
+    if (t - this.cmdAt > 5) this.power = 0;
+    const inv = this.cfg.invert ? -1 : 1;
+    const p = this.power * inv;
+    const want = Math.sign(p);
+    if (want && want !== this.fwd && this.v < 0.05) { this.reverse(); this.fwd = want; }
+    let target = Math.abs(p) < STALL || this.crashed ? 0 : (Math.abs(p) / 100) * (this.cfg.speed || 34) * this.bias;
+    if (want && want !== this.fwd) target = 0;
     if (target > this.v) this.v = Math.min(target, this.v + ACCEL * dt);
-    else this.v = Math.max(target, this.v - DECEL * 1.5 * dt);
-    if (la.stopAt < 0.3) this.v = 0;
-    if (this.running) this.status = this.v < 0.5 && la.reason ? `waiting: ${la.reason}` : la.reason === 'caution' ? 'caution' : 'running';
-
-    // Shuttle: reverse after standing at a buffer stop.
-    if (this.v === 0 && la.reason === 'buffer stop' && this.running) {
-      if (!this.bufferSince) this.bufferSince = t;
-      if (t - this.bufferSince > 3) { this.reverse(); this.bufferSince = 0; }
-    } else this.bufferSince = 0;
-
+    else this.v = Math.max(target, this.v - DECEL * dt);
+    this.bat = Math.max(1, this.bat - this.v * dt * 0.0004);
     this.advance(this.v * dt);
     this._cars = this.carRanges();
   }
@@ -200,6 +216,8 @@ export class SimTrain {
       const len = this.track.pathLen(this.head.id, this.head.p);
       const end = this.head.dir > 0 ? len : 0;
       const room = Math.abs(end - this.head.s);
+      const step = Math.min(dist, room);
+      this.checkSignals(this.head.s, this.head.s + this.head.dir * step);
       if (dist <= room) {
         this.head.s += this.head.dir * dist;
         this.hist[0].b = this.head.s;
@@ -211,21 +229,33 @@ export class SimTrain {
       const path = this.track.def(this.head.id).paths[this.head.p];
       const outK = this.head.dir > 0 ? path.to : path.from;
       const l = this.track.linked(this.head.id, outK);
-      if (!l) { this.v = 0; break; }
-      const nx = this.track.enter(l.id, l.k, this.world.states);
-      if (!nx) { this.v = 0; break; }
-      const def = this.track.def(l.id);
-      if (def.isSwitch && l.k !== 0 && this.world.states(l.id) !== nx.p) {
+      const nx = l && this.track.enter(l.id, l.k, this.world.states);
+      if (!nx) {
+        if (this.v > 3) this.world.emit({ type: 'buffer', train: this.cfg.name });
+        this.v = 0;
+        break;
+      }
+      if (this.track.def(l.id).isSwitch && l.k !== 0 && this.world.states(l.id) !== nx.p) {
         this.world.switches.set(l.id, nx.p);                 // trailed through: points pushed over
         this.world.emit({ type: 'trailed', piece: l.id, train: this.cfg.name });
       }
       this.head = { id: nx.id, p: nx.p, s: nx.s, dir: nx.dir };
       this.hist.unshift({ id: nx.id, p: nx.p, dir: nx.dir, a: nx.s, b: nx.s });
     }
-    // trim history behind the tail
     let cum = 0, keep = 0;
     for (const h of this.hist) { keep++; cum += Math.abs(h.b - h.a); if (cum > this.len + 2) break; }
     this.hist.length = keep;
+  }
+
+  // Report passing a signal at red (SPAD), as a safety check on the controller.
+  checkSignals(s0, s1) {
+    if (Math.abs(s1 - s0) < 1e-9) return;
+    const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
+    for (const g of this.world.signalsOn(this.head.id, this.head.p)) {
+      if (g.dir === this.head.dir && g.s > lo && g.s <= hi && (g.aspect === 'R' || g.aspect === 'X')) {
+        this.world.emit({ type: 'spad', train: this.cfg.name, signal: g.key });
+      }
+    }
   }
 
   reverse() {
@@ -280,7 +310,12 @@ export class SimModule {
     for (let i = 0; i < order.length; i++) if (px[h.offset + i]) return order[i];
     return 'X';
   }
-  colourOf(h, lamp) { return (this.pixels[h.chain] || [])[h.offset + lamp] || 0; }
+  // Colour a pixel shows right now, including flashing.
+  pixelNow(chain, i) {
+    const v = (this.pixels[chain] || [])[i] || 0;
+    if (!v || !this.flash?.[chain]?.has(i)) return v;
+    return Math.floor((this.world.time * 1000) / (this.per?.[chain] || 500)) % 2 ? 0 : v;
+  }
 
   onCmd(t, m) {
     if (this.world.time < this.offlineUntil) return;          // updating: deaf
@@ -288,6 +323,12 @@ export class SimModule {
       const c = m.c || 0, o = m.o || 0, px = this.pixels[c];
       if (!px) return;
       (m.p || []).forEach((hex, i) => { if (o + i < px.length) px[o + i] = parseInt(hex, 16) || 0; });
+      this.flash ||= [new Set(), new Set()];
+      const n = (m.p || []).length;
+      for (let k = o; k < o + n; k++) this.flash[c].delete(k);
+      for (const k of m.fl || []) this.flash[c].add(k);
+      this.per ||= [500, 500];
+      this.per[c] = m.per || 500;
     } else if (t === 'servo') {
       if (m.i >= this.servoPos.length) return;
       this.servoQueue = this.servoQueue.filter((q) => q.i !== m.i);
@@ -342,7 +383,7 @@ export class SimModule {
         if (t - this.nfc.clearSince > 1) { this.nfc.armed = false; this.nfc.seen.clear(); }
       }
       if (this.nfc.armed) {
-        const uid = this.world.tagNear(site.center, 4);
+        const uid = this.world.tagNear(site.center, 5);
         if (uid && !this.nfc.seen.has(uid)) {
           this.nfc.seen.add(uid);
           this.pub('tag', { site: this.hw.nfcSite, uid });
@@ -363,7 +404,8 @@ export class SimModule {
         b.flipped = true;
         this.servoPos[b.i] = b.pos;
         const link = this.mod.servos[b.i];
-        if (link) this.world.switches.set(link.piece, b.pos ^ (link.invert ? 1 : 0));
+        if (link?.crossing) this.world.crossings.set(link.crossing, b.pos ^ (link.invert ? 1 : 0));
+        else if (link) this.world.switches.set(link.piece, b.pos ^ (link.invert ? 1 : 0));
       }
       if (t - b.start >= travel + 0.3) {
         this.pub('servo', { i: b.i, pos: b.pos, done: 1 });

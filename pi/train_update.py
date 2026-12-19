@@ -26,7 +26,8 @@ from pathlib import Path
 BASE = Path("/opt/train-ctrl")
 STATE = Path("/var/lib/train-ctrl")
 CONFIG = Path("/etc/train-ctrl/config.yaml")
-SERVICES = ["train-relay", "train-web"]
+SERVICES = ["train-relay", "train-web", "train-hubs"]
+HEALTH = ["train-relay", "train-web"]      # must come back for an update to be kept
 ASSET = "train-ctrl.tar.gz"
 KEEP = 3
 
@@ -116,7 +117,7 @@ def healthy(version, port):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/info", timeout=3) as r:
                 if json.load(r).get("version") == version:
-                    ok = all(subprocess.run(["systemctl", "is-active", "--quiet", s]).returncode == 0 for s in SERVICES)
+                    ok = all(subprocess.run(["systemctl", "is-active", "--quiet", s]).returncode == 0 for s in HEALTH)
                     if ok:
                         return True
         except (OSError, ValueError):
@@ -172,6 +173,9 @@ def apply(cfg):
     previous = (BASE / "current").resolve() if (BASE / "current").exists() else None
     status(state=f"installing {latest}")
     switch_to(rel)
+    hook = rel / "pi" / "post_update.sh"
+    if hook.exists():   # new services or packages that this release needs
+        subprocess.run(["sh", str(hook)], timeout=900, check=False)
     restart()
     if healthy(latest, cfg.get("web_port", 80)):
         prune()

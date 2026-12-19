@@ -18,7 +18,7 @@ modules around it and running it, either in simulation or live.
 | Folder | What |
 |---|---|
 | `web/` | The app: track designer, module placement, simulator, controller, system page. Plain ES modules, no build step |
-| `pi/` | Pi services: `train_relay.py` (serial ⇄ MQTT), `train_web.py` (web server, layout store, firmware for updates), `train_update.py` (auto-update with rollback), systemd units, installer |
+| `pi/` | Pi services: `train_relay.py` (serial ⇄ MQTT), `train_web.py` (web server, layout store, firmware for updates), `train_hubs.py` (Powered Up hubs over Bluetooth), `train_update.py` (auto-update with rollback, then `post_update.sh`), systemd units, installer |
 | `firmware/module` | Module firmware (PlatformIO) |
 | `firmware/bridge` | Bridge firmware (PlatformIO) |
 | `firmware/PROTOCOL.md` | The radio protocol. `firmware/README.md` has the MQTT topics and module settings |
@@ -44,6 +44,13 @@ from any static web server to use it as a simulator only.
   board has (4 IR inputs, 1 NFC, 2 servos without a PCA9685, 16 pixels a chain).
   Type the module's MAC and **Save**, and the Pi names it on MQTT. **Send settings to
   module** configures the real board to match what you placed.
+* **Stations and crossings** (Track tab). Platforms go beside the track. Give each a station name, a length and a stop time; trains on Auto call there with their front near the far end. Level crossings go on the track. Link a module servo to a crossing for its barriers and add its lights (2 pixels) to a signal chain; it closes when a train is within about 55 cm or a section next to it is occupied.
+* **Trains** (Trains tab). Add each train and choose a simplified icon: steam, diesel, electric, high-speed, shunter or tram, with coaches, wagons, containers or tanks and a colour. **Read tag** pairs its NFC tag: run the loco over any reader. **Find hubs** pairs its Powered Up hub: switch the hub on and press its green button. Choose motor port A or B, whether the motor runs backwards, and whether it calls at stations.
+* **Driving.** Each train is on **Auto** or **Manual**.
+  * **Auto:** the controller drives it from signal to signal, slowing for amber, stopping for red and calling at stations. It reverses at buffer stops.
+  * **Manual:** you drive with a throttle, and a red signal still stops the train.
+  * **Position between sensors:** the controller estimates it from the power it has sent, and every sensor confirms it. Trains stop short of a red signal by a margin that grows with the distance since the last sensor. A sensor pair measures speed and corrects each train's calibration. If an expected sensor doesn't report, the train is stopped as lost.
+  * **The Pi end:** `train_hubs.py` talks to the hubs over Bluetooth and stops any train that has had no command for 5 seconds, so closing the browser stops the trains.
 * **Run.**
   * In **Simulation**, virtual trains run on your layout. Virtual modules behave like
     the firmware: the 250 ms clear filter, pass timing, NFC arming and servo travel,
@@ -63,8 +70,10 @@ from any static web server to use it as a simulator only.
 
 1. Raspberry Pi OS Lite (Bookworm or later) on a Pi Zero 2 W, on your Wi-Fi.
 2. Enable the UART: `sudo raspi-config` → Interface Options → Serial Port → login shell
-   **No**, hardware **Yes**. Add `dtoverlay=disable-bt` to `/boot/firmware/config.txt`
-   so the full UART is on GPIO14/15 (needed for 460800 baud). Reboot.
+   **No**, hardware **Yes**. Add `dtoverlay=miniuart-bt` and `core_freq=250` to
+   `/boot/firmware/config.txt`, so the full UART is on GPIO14/15 for the bridge (460800
+   baud) and Bluetooth keeps working for the train hubs. Reboot. (The installer does this
+   too, and changes an old `disable-bt` line.)
 3. Wire the bridge: XIAO D6 (TX) → Pi GPIO15 (RXD), XIAO D7 (RX) → Pi GPIO14 (TXD), GND → GND.
 4. Install:
    ```sh
@@ -124,6 +133,6 @@ Everything here builds and the simulation test passes. What has been tested:
   simulated bridge;
 * the updater's install and rollback, offline.
 
-Not yet run on real boards. Not done yet: driving the trains themselves (LEGO
-Powered Up over Bluetooth from the Pi) and running the controller on the Pi with no
-browser open.
+Not yet run on real boards or real hubs: the Bluetooth hub service is written to the
+LEGO Wireless Protocol 3.0 and its messages are unit-tested, but it hasn't met a hub.
+Not done yet: running the controller on the Pi with no browser open.

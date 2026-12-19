@@ -86,11 +86,11 @@ section > .wrap > p{max-width:44em;color:var(--muted);margin:0 0 22px}
     <h2>Five steps from parts to a running layout</h2>
     <p>Do them in this order. The first needs nothing but this browser.</p>
     <div class="steps">
-      <div class="card"><span class="n">1</span><h3>Design in the simulator</h3><p>Build your track from LEGO pieces, place modules and their sensors, servos and signals, and watch trains run. Export the layout to load on the Pi later.</p></div>
+      <div class="card"><span class="n">1</span><h3>Design in the simulator</h3><p>Build your track from LEGO pieces, add stations and level crossings, place modules with their sensors, servos and signals, add trains and watch them run. Export the layout to load on the Pi later.</p></div>
       <div class="card"><span class="n">2</span><h3>Flash the boards</h3><p>Plug each Feather module and the XIAO bridge into this computer and press its button below. Chrome or Edge on a desktop.</p></div>
       <div class="card"><span class="n">3</span><h3>Prepare the Pi</h3><p>Raspberry Pi OS Lite, serial port on, bridge wired to the header.</p></div>
       <div class="card"><span class="n">4</span><h3>Install and configure</h3><p>One command installs everything. Paste in the config this page generates for your Wi-Fi.</p></div>
-      <div class="card"><span class="n">5</span><h3>Pair and run</h3><p>Switch modules on, type each module's address into the designer, send it its settings, mark where trains stand and release the signals.</p></div>
+      <div class="card"><span class="n">5</span><h3>Pair and run</h3><p>Switch modules on and give each its address, add your trains and pair their NFC tags and hubs, place them on the plan and release the signals.</p></div>
     </div>
   </div>
 </section>
@@ -177,10 +177,10 @@ ol.do{margin:0;padding-left:22px}ol.do li{margin:0 0 12px}
       </svg>
       <ol class="do">
         <li>Write <b>Raspberry Pi OS Lite (64-bit)</b> to a microSD card with <a href="https://www.raspberrypi.com/software/">Raspberry Pi Imager</a>. In its settings, set the hostname to <code>train-ctrl</code>, your Wi-Fi and SSH.</li>
-        <li>Turn on the serial port, turn off the serial console, and put the full UART on the header:
+        <li>Turn on the serial port, turn off the serial console, and put the full UART on the header. Bluetooth moves to the Pi's second UART and stays on for the train hubs:
           <div class="codebox"><button class="copy">Copy</button><pre><code>sudo raspi-config nonint do_serial_hw 0
 sudo raspi-config nonint do_serial_cons 1
-echo dtoverlay=disable-bt | sudo tee -a /boot/firmware/config.txt
+printf 'dtoverlay=miniuart-bt\ncore_freq=250\n' | sudo tee -a /boot/firmware/config.txt
 sudo reboot</code></pre></div></li>
         <li>Wire the bridge as shown, then install train-ctrl:
           <div class="codebox"><button class="copy">Copy</button><pre><code>sudo apt-get install -y git
@@ -232,7 +232,8 @@ cd train-ctrl &amp;&amp; sudo sh pi/install.sh</code></pre></div></li>
         <li>On the Pi's <b>Modules</b> tab, load your layout (<b>File → Import</b>), pick the module and type that address into <b>Hardware</b>. Press <b>Save</b>; the Pi now calls it by its name.</li>
         <li>Press <b>Send settings to module</b>. It reboots with the right number of sensors, sites and signal pixels.</li>
         <li>Press <b>Identify</b> to flash the board's LED and check you have the right one.</li>
-        <li>On <b>Run</b>, choose <b>Live layout</b>. Every signal starts at red. Shift-click each section with a train in it, then <b>Release signals</b>.</li>
+        <li>On <b>Trains</b>, add each train: pick its locomotive icon, carriages and colour. Press <b>Read tag</b> and run the loco over any NFC reader. Press <b>Find hubs</b>, switch the train's hub on, press its green button, and pair it.</li>
+        <li>On <b>Run</b>, choose <b>Live layout</b>. Every signal starts at red and trains are held. Press <b>Place on track</b> for each train and click where its front is, then <b>Release signals</b>. Set each train to <b>Auto</b> or drive it on <b>Manual</b>.</li>
       </ol>
       <div class="card">
         <h3>Updates look after themselves</h3>
@@ -261,6 +262,7 @@ footer{padding:28px 0;color:var(--muted);font-size:14px}
     ['Signal heads (SK6812MINI-C)', 'as needed', '2- or 3-light signals, printed shell and small PCB', ''],
     ['3.7 V Li-ion cell', '1 per module', 'Power, charged over the Feather\u2019s USB-C', ''],
     ['NTAG213 stickers', '1 per train', 'One under each loco or in its battery box', ''],
+    ['LEGO Powered Up hub 88009 and train motor 88011', '1 per train', 'The Pi drives each train over Bluetooth', 'https://www.lego.com/en-gb/product/hub-88009'],
   ];
   const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   document.getElementById('partsBody').innerHTML = parts.map(([n, q, u, url]) =>

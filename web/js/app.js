@@ -5,7 +5,8 @@ import { View, el, drawPiece, pieceIcon, ptsAttr } from './view.js';
 import { TEMPLATES } from './templates.js';
 import { moduleHw, cableRuns, modId } from './hw.js';
 import { LocalBus, MqttBus, parse } from './bus.js';
-import { SimWorld, SimModule, trainLength } from './sim.js';
+import { SimWorld, SimModule, trainLength, hubAddr, tagOf, CAR_LEN, CAR_GAP } from './sim.js';
+import { LOCO_TYPES, CAR_TYPES, trainIcon, locoIcon, newTrain, upgradeTrain } from './trains.js';
 import { Controller } from './controller.js';
 
 const $ = (s) => document.querySelector(s);
@@ -16,7 +17,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 
 const S = {
   layout: null, track: null, tab: 'track',
-  sel: { piece: null, conn: null }, modSel: null, mode: null,
+  sel: { piece: null, conn: null, obj: null }, modSel: null, mode: null,
   undo: [], dirty: false,
   pi: null,                // /api/info when served from the Pi
   runMode: 'sim',          // 'sim' | 'live'
@@ -60,9 +61,10 @@ function undo() {
 
 function setLayout(layout, o = {}) {
   S.layout = layout;
-  S.layout.modules ||= []; S.layout.trains ||= [];
+  S.layout.modules ||= []; S.layout.trains ||= []; S.layout.platforms ||= []; S.layout.crossings ||= [];
+  S.layout.trains.forEach(upgradeTrain);
   S.track = new Track(S.layout);
-  S.sel = { piece: null, conn: null };
+  S.sel = { piece: null, conn: null, obj: null };
   S.modSel = S.layout.modules[0]?.uid || null;
   if (!o.keepUndo) S.undo = [];
   $('#layoutName').value = layout.name || 'My layout';
@@ -94,6 +96,78 @@ function renderTrack() {
     const def = PIECES[pc.t];
     drawPiece(L, pc, { selected: S.tab === 'track' && S.sel.piece === pc.id, active: def.isSwitch ? switchState(pc.id) : null });
   }
+}
+
+// Stations (platforms beside the track) and level crossings.
+function sceneryPath(at, len) {
+  // poses along the track either side of `at`, all headed in the +s direction of at's path
+  const half = len / 2;
+  const walk = (dir) => {
+    const out = [];
+    for (const sp of S.track.route({ ...at, dir }, half, () => 0).spans) {
+      const n = Math.max(1, Math.ceil(Math.abs(sp.s1 - sp.s0) / 2));
+      for (let i = 0; i <= n; i++) {
+        const q = pathPose(S.track.piece(sp.id), sp.p, sp.s0 + ((sp.s1 - sp.s0) * i) / n);
+        out.push({ ...q, h: q.h + (sp.dir === dir ? 0 : 180) });
+      }
+    }
+    return out;
+  };
+  return [...walk(-1).reverse(), ...walk(1)].filter((q, i, arr) => i === 0 || Math.hypot(q.x - arr[i - 1].x, q.y - arr[i - 1].y) > 0.05);
+}
+
+function renderScenery() {
+  const L = view.layers.scenery, X = view.layers.crossings;
+  L.replaceChildren(); X.replaceChildren();
+  const selObj = S.tab === 'track' ? S.sel.obj : null;
+  for (const pl of S.layout.platforms) {
+    if (!S.track.piece(pl.at.id)) continue;
+    const pts = sceneryPath(pl.at, pl.len || 96);
+    const side = pl.side || 1;
+    const edge = offsetPtsSide(pts, side * 5.2), outer = offsetPtsSide(pts, side * 11.5);
+    const poly = [...edge, ...outer.slice().reverse()];
+    const sel = selObj?.uid === pl.uid;
+    el('polygon', { points: ptsAttr(poly), fill: '#d8d2c4', stroke: sel ? '#0055bf' : '#b9b2a2', 'stroke-width': sel ? 0.8 : 0.4 }, L);
+    el('polyline', { points: ptsAttr(offsetPtsSide(pts, side * 5.9)), fill: 'none', stroke: '#f2cd37', 'stroke-width': 0.6 }, L);
+    const mid = pts[Math.floor(pts.length / 2)];
+    const lbl = offsetPtsSide([mid], side * 8.4)[0];
+    const t = el('text', { x: lbl.x, y: lbl.y + 1.1, 'text-anchor': 'middle', 'font-size': 3.2, 'font-weight': 700, fill: '#4a4637' }, L);
+    t.textContent = pl.station || 'Platform';
+  }
+  for (const x of S.layout.crossings) {
+    if (!S.track.piece(x.at.id)) continue;
+    const q = S.track.pose(x.at), sel = selObj?.uid === x.uid;
+    const g = el('g', { transform: `translate(${q.x} ${q.y}) rotate(${q.h})` }, X);
+    el('rect', { x: -7, y: -22, width: 14, height: 44, fill: '#5b5e63', opacity: 0.9, stroke: sel ? '#0055bf' : 'none', 'stroke-width': 0.8 }, g);
+    el('line', { x1: -7, y1: -22, x2: -7, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
+    el('line', { x1: 7, y1: -22, x2: 7, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
+    for (const y of [-18, -10, 10, 18]) el('line', { x1: -6, y1: y, x2: 6, y2: y, stroke: '#fff', 'stroke-width': 0.4, 'stroke-dasharray': '1.2 1' }, g);
+    const down = crossingClosed(x.uid);
+    for (const [bx, by, dir] of [[-9, -13, 1], [9, 13, -1]]) {
+      el('circle', { cx: bx, cy: by, r: 1.1, fill: '#2b2d31' }, g);
+      const lit = down && Math.floor(performance.now() / 400) % 2 === (dir > 0 ? 0 : 1);
+      el('circle', { cx: bx + (dir > 0 ? -2.2 : 2.2), cy: by, r: 0.9, fill: lit ? '#ff2a2a' : '#5a1a1a' }, g);
+      const len = 11;
+      const x2 = down ? bx + dir * len : bx, y2 = down ? by : by + (dir > 0 ? -1 : 1) * 0.0 - dir * len * 0.95;
+      el('line', { x1: bx, y1: by, x2, y2: down ? by : by - dir * len, stroke: '#fff', 'stroke-width': 1.1, 'stroke-linecap': 'round' }, g);
+      el('line', { x1: bx, y1: by, x2, y2: down ? by : by - dir * len, stroke: '#d01012', 'stroke-width': 1.1, 'stroke-dasharray': '1.6 1.6', 'stroke-linecap': 'round' }, g);
+      void y2;
+    }
+    if (S.tab === 'track' || sel) {
+      const t = el('text', { x: q.x, y: q.y - 24, class: 'label small', 'text-anchor': 'middle' }, X);
+      t.textContent = x.name || 'Level crossing';
+    }
+  }
+}
+
+function offsetPtsSide(pts, d) {
+  return pts.map((p) => { const a = (p.h + 90) * Math.PI / 180; return { x: p.x + d * Math.cos(a), y: p.y + d * Math.sin(a), h: p.h }; });
+}
+
+function crossingClosed(uid) {
+  if (S.tab !== 'run') return false;
+  if (S.runMode === 'sim' && S.sim) return !!S.sim.world.crossings.get(uid);
+  return !!S.live?.ctl.xings.get(uid)?.closed;
 }
 
 function renderHandles() {
@@ -167,11 +241,18 @@ function renderAccessories() {
     });
     // servo links
     (m.servos || []).forEach((sv, i) => {
-      const pc = S.track.piece(sv.piece);
-      if (!pc) return;
-      const p = pathPose(pc, 0, 8);
-      const a = (p.h + (pc.m ? 90 : -90)) * Math.PI / 180;
-      const x = p.x + 7.5 * Math.cos(a), y = p.y + 7.5 * Math.sin(a);
+      let x, y;
+      if (sv.crossing) {
+        if (!sv.at || !S.track.piece(sv.at.id)) return;
+        const q = S.track.pose(sv.at), a = (q.h - 90) * Math.PI / 180;
+        x = q.x + 24 * Math.cos(a) + 10 * Math.cos(q.h * Math.PI / 180); y = q.y + 24 * Math.sin(a) + 10 * Math.sin(q.h * Math.PI / 180);
+      } else {
+        const pc = S.track.piece(sv.piece);
+        if (!pc) return;
+        const p = pathPose(pc, 0, 8);
+        const a = (p.h + (pc.m ? 90 : -90)) * Math.PI / 180;
+        x = p.x + 7.5 * Math.cos(a); y = p.y + 7.5 * Math.sin(a);
+      }
       el('circle', { cx: x, cy: y, r: 2.4, fill: col, stroke: '#fff', 'stroke-width': 0.5 }, g);
       const t = el('text', { x, y: y + 1.1, 'text-anchor': 'middle', 'font-size': 3, fill: '#fff', 'font-weight': 700 }, g);
       t.textContent = `S${i + 1}`;
@@ -235,28 +316,54 @@ function renderDynamic() {
       }
     });
   }
+  const label = (x, y, text) => { const t = el('text', { x, y: y - 6, class: 'label', 'text-anchor': 'middle' }, T); t.textContent = text; };
   if (S.runMode === 'sim' && S.sim) {
     for (const tr of S.sim.world.trains) {
-      const cars = tr.carPolylines();
+      const cars = tr.carPolylines(), loco = tr.locoIndex;
       cars.forEach((pts, i) => {
         if (pts.length < 2) return;
+        const colour = tr.cfg.colour || '#555';
         el('polyline', { points: ptsAttr(pts), fill: 'none', stroke: '#1f2328', 'stroke-width': 6.4, 'stroke-linecap': 'round', opacity: 0.35 }, T);
-        el('polyline', { points: ptsAttr(pts), fill: 'none', stroke: tr.cfg.colour || '#555', 'stroke-width': 5.6, 'stroke-linecap': 'round' }, T);
-        if (i === 0) {
-          const h = pts[0];
-          el('circle', { cx: h.x, cy: h.y, r: 1.4, fill: '#fff8c4', stroke: '#1f2328', 'stroke-width': 0.3 }, T);
-          const lbl = el('text', { x: h.x, y: h.y - 6, class: 'label', 'text-anchor': 'middle' }, T);
-          lbl.textContent = tr.cfg.name;
+        el('polyline', { points: ptsAttr(pts), fill: 'none', stroke: i === loco ? shadeHex(colour, 0.7) : colour, 'stroke-width': 5.6, 'stroke-linecap': 'round' }, T);
+        if (i === loco) {
+          const f = tr.fwd > 0 ? pts[0] : pts[pts.length - 1];
+          el('circle', { cx: f.x, cy: f.y, r: 1.4, fill: '#fff8c4', stroke: '#1f2328', 'stroke-width': 0.3 }, T);
         }
+        if (i === 0) label(pts[0].x, pts[0].y, tr.cfg.name + (tr.crashed ? ' (collided)' : ''));
       });
+      const est = S.sim.ctl.trains.get(tr.cfg.uid);
+      if (est?.pos && S.showEst) {
+        const q = S.track.pose(est.pos);
+        el('circle', { cx: q.x, cy: q.y, r: 2.4, fill: 'none', stroke: '#1f2328', 'stroke-width': 0.4, 'stroke-dasharray': '0.8 0.6' }, T);
+      }
+    }
+  } else if (S.live) {
+    // live: where the controller believes each train is (confirmed at every sensor)
+    for (const st of S.live.ctl.trains.values()) {
+      const spans = S.live.ctl.bodyOf(st);
+      if (!spans) continue;
+      const pts = [];
+      for (const sp of spans) {
+        const n = Math.max(1, Math.ceil(Math.abs(sp.s1 - sp.s0) / 2));
+        for (let i = 0; i <= n; i++) pts.push(pathPose(S.track.piece(sp.id), sp.p, sp.s0 + ((sp.s1 - sp.s0) * i) / n));
+      }
+      if (pts.length < 2) continue;
+      el('polyline', { points: ptsAttr(pts), fill: 'none', stroke: st.cfg.colour || '#555', 'stroke-width': 5.6, 'stroke-linecap': 'round', opacity: st.lost ? 0.3 : 0.8 }, T);
+      el('circle', { cx: pts[0].x, cy: pts[0].y, r: 1.4, fill: '#fff8c4', stroke: '#1f2328', 'stroke-width': 0.3 }, T);
+      label(pts[0].x, pts[0].y, st.cfg.name + (st.lost ? ' (lost)' : ''));
     }
   }
+}
+
+function shadeHex(hex, f) {
+  const n = parseInt(String(hex).replace('#', ''), 16) || 0;
+  return `#${[16, 8, 0].map((s) => Math.max(0, Math.min(255, Math.round(((n >> s) & 255) * f))).toString(16).padStart(2, '0')).join('')}`;
 }
 
 function renderAll() {
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === S.tab));
   $('#log').classList.toggle('hidden', S.tab !== 'run');
-  renderTrack(); renderHandles(); renderAccessories(); renderDynamic();
+  renderScenery(); renderTrack(); renderHandles(); renderAccessories(); renderDynamic();
   renderSide();
   updateHint();
 }
@@ -266,9 +373,13 @@ function updateHint() {
   let h = '';
   if (m?.kind === 'placeSite') h = `Click the track to place a ${m.pair ? 'sensor pair (direction and speed)' : 'single sensor'}. Esc to cancel.`;
   else if (m?.kind === 'placeHead') h = `Click beside the track: the signal goes on that side and faces trains that keep it on their left${m.both ? ', with a second head facing the other way' : ''}. It joins the end of chain ${m.chain + 1}. Esc to cancel.`;
-  else if (m?.kind === 'linkServo') h = 'Click a set of points to drive with this servo. Esc to cancel.';
+  else if (m?.kind === 'linkServo') h = 'Click a set of points, or a level crossing for its barriers, to drive with this servo. Esc to cancel.';
   else if (m?.kind === 'moveModule') h = 'Click where the module sits on the layout. Esc to cancel.';
   else if (m?.kind === 'addTrain') h = 'Click the track to put a train there (it faces along the track). Esc to cancel.';
+  else if (m?.kind === 'placeTrain') h = `Click the track where the front of ${S.layout.trains.find((t) => t.uid === m.uid)?.name || 'the train'} is. It faces the way the track was laid; press Reverse afterwards if not. Esc to cancel.`;
+  else if (m?.kind === 'placePlatform') h = 'Click beside the track: the platform goes on that side, centred where you click. Esc to cancel.';
+  else if (m?.kind === 'placeCrossing') h = 'Click the track where the road crosses it. Esc to cancel.';
+  else if (m?.kind === 'xingLights') h = 'Click the level crossing whose lights are on this chain. Esc to cancel.';
   else if (S.tab === 'track') h = S.layout.pieces.length ? 'Pick a piece to attach it at the yellow connector. Drag a piece to move its group. F flip · T turn around · R rotate group · Del delete' : 'Pick a piece to start, or choose an example from File.';
   else if (S.tab === 'run') h = 'Click points to switch them. Shift-click a section to mark it occupied or free.';
   $('#hint').textContent = h;
@@ -280,7 +391,7 @@ function updateHint() {
 function renderSide() {
   const side = $('#side');
   side.replaceChildren();
-  ({ track: sideTrack, modules: sideModules, run: sideRun, system: sideSystem })[S.tab](side);
+  ({ track: sideTrack, modules: sideModules, trains: sideTrains, run: sideRun, system: sideSystem })[S.tab](side);
 }
 
 function html(parent, str) { const d = document.createElement('div'); d.innerHTML = str; parent.append(...d.childNodes); return parent; }
@@ -306,9 +417,55 @@ function sideTrack(side) {
       pal.append(b);
     }
   }
+  html(side, '<div class="muted" style="margin:8px 0 4px">Stations and crossings</div>');
+  const sc = document.createElement('div'); sc.className = 'row';
+  for (const [label, mode] of [['+ Platform', 'placePlatform'], ['+ Level crossing', 'placeCrossing']]) {
+    const b = document.createElement('button'); b.className = 'btn small'; b.textContent = label;
+    b.onclick = () => setMode({ kind: mode });
+    sc.append(b);
+  }
+  side.append(sc);
+
+  const obj = S.sel.obj && (S.sel.obj.kind === 'platform' ? S.layout.platforms : S.layout.crossings).find((o) => o.uid === S.sel.obj.uid);
   const pc = S.sel.piece != null ? S.track.piece(S.sel.piece) : null;
   html(side, '<h2>Selected</h2>');
-  if (pc) {
+  if (obj) {
+    const f = (label, value, type, onchange, extra = {}) => {
+      const w = html(document.createElement('label'), label); w.className = 'field';
+      const i = document.createElement('input'); i.type = type; i.value = value; Object.assign(i, extra);
+      i.onchange = () => { snapshot(); onchange(type === 'number' ? +i.value : i.value.trim()); changed(); renderAll(); };
+      w.append(i); side.append(w);
+    };
+    if (S.sel.obj.kind === 'platform') {
+      const names = [...new Set(S.layout.platforms.map((p) => p.station).filter(Boolean))];
+      f('Station name', obj.station || '', 'text', (v) => { obj.station = v; }, { list: 'stationNames' });
+      if (!document.getElementById('stationNames')) document.body.append(Object.assign(document.createElement('datalist'), { id: 'stationNames' }));
+      $('#stationNames').innerHTML = names.map((n) => `<option value="${esc(n)}">`).join('');
+      f('Platform length (studs)', obj.len || 96, 'number', (v) => { obj.len = Math.max(32, Math.min(320, v || 96)); }, { min: 32, max: 320, step: 16 });
+      f('Stop for (seconds)', obj.dwell ?? 8, 'number', (v) => { obj.dwell = Math.max(0, Math.min(300, v || 0)); }, { min: 0, max: 300 });
+      html(side, `<div class="muted">${Math.round((obj.len || 96) * 0.8)} cm long. Trains on Auto that stop at stations halt with their front near the far end.</div>`);
+    } else {
+      f('Road name', obj.name || '', 'text', (v) => { obj.name = v; });
+      html(side, '<div class="muted">Closes when a train is within about 55 cm, or a section next to it is occupied. On the Modules tab, link a servo to it for the barriers and add its lights to a signal chain.</div>');
+    }
+    const row = document.createElement('div'); row.className = 'row';
+    if (S.sel.obj.kind === 'platform') {
+      const fl = document.createElement('button'); fl.className = 'btn small'; fl.textContent = 'Other side of the track';
+      fl.onclick = () => { snapshot(); obj.side = -(obj.side || 1); changed(); renderAll(); };
+      row.append(fl);
+    }
+    const del = document.createElement('button'); del.className = 'btn small red'; del.textContent = 'Delete';
+    del.onclick = () => {
+      snapshot();
+      if (S.sel.obj.kind === 'platform') S.layout.platforms = S.layout.platforms.filter((o) => o !== obj);
+      else {
+        S.layout.crossings = S.layout.crossings.filter((o) => o !== obj);
+        for (const m of S.layout.modules) { m.servos = m.servos.filter((s) => s.crossing !== obj.uid); m.chains = m.chains.map((ch) => ch.filter((h) => h.xing !== obj.uid)); }
+      }
+      S.sel.obj = null; changed(); renderAll();
+    };
+    row.append(del); side.append(row);
+  } else if (pc) {
     const def = PIECES[pc.t];
     html(side, `<div class="kv"><b>Piece</b><span>${esc(def.name)}${def.isSwitch || def.group === 'Curves' ? (pc.m ? ' (left)' : ' (right)') : ''}</span><b>Part</b><span>${esc(def.part || '')}</span></div>`);
     const row = html(document.createElement('div'), '');
@@ -382,18 +539,18 @@ function sideModules(side) {
       ]));
       btnRow([['+ Sensor pair', () => setMode({ kind: 'placeSite', uid: m.uid, pair: true })], ['+ Single sensor', () => setMode({ kind: 'placeSite', uid: m.uid, pair: false })]]);
 
-      sec('Point servos');
-      (m.servos || []).forEach((sv, i) => item(`Servo ${i + 1} → points #${sv.piece}`, [
+      sec('Servos (points and crossing barriers)');
+      (m.servos || []).forEach((sv, i) => item(`Servo ${i + 1} → ${sv.crossing ? `crossing ${esc(S.layout.crossings.find((x) => x.uid === sv.crossing)?.name || '')} barriers` : `points #${sv.piece}`}`, [
         [sv.invert ? 'Inverted' : 'Normal', () => { snapshot(); sv.invert = !sv.invert; changed(); renderAll(); }],
         ['✕', () => { snapshot(); m.servos.splice(i, 1); changed(); renderAll(); }, 'btn small red'],
       ]));
-      btnRow([['+ Link points', () => setMode({ kind: 'linkServo', uid: m.uid })]]);
+      btnRow([['+ Link points or crossing', () => setMode({ kind: 'linkServo', uid: m.uid })]]);
 
       [0, 1].forEach((c) => {
         sec(`Signal chain ${c + 1} · ${hw.chainPixels[c]} of 16 pixels · wired module → ${c + 1}.1 → ${c + 1}.2 …`);
         const ch = m.chains[c] || [];
-        ch.forEach((h, i) => item(`<b>${c + 1}.${i + 1}</b> ${h.lights}-light · ${h.both ? 'both ways' : 'one way'} <span class="muted">(${h.lights * (h.both ? 2 : 1)} px)</span>`, [
-          ['Facing', () => { snapshot(); cycleFacing(h); changed(); renderAll(); }],
+        ch.forEach((h, i) => item(h.xing ? `<b>${c + 1}.${i + 1}</b> crossing lights · ${esc(S.layout.crossings.find((x) => x.uid === h.xing)?.name || 'level crossing')} <span class="muted">(2 px)</span>` : `<b>${c + 1}.${i + 1}</b> ${h.lights}-light · ${h.both ? 'both ways' : 'one way'} <span class="muted">(${h.lights * (h.both ? 2 : 1)} px)</span>`, [
+          ...(h.xing ? [] : [['Facing', () => { snapshot(); cycleFacing(h); changed(); renderAll(); }]]),
           ['▲', () => { if (i > 0) { snapshot(); [ch[i - 1], ch[i]] = [ch[i], ch[i - 1]]; changed(); renderAll(); } }],
           ['▼', () => { if (i < ch.length - 1) { snapshot(); [ch[i + 1], ch[i]] = [ch[i], ch[i + 1]]; changed(); renderAll(); } }],
           [`→${2 - c}`, () => { snapshot(); ch.splice(i, 1); (m.chains[1 - c] ||= []).push(h); changed(); renderAll(); }],
@@ -404,6 +561,7 @@ function sideModules(side) {
           ['+ 2-light', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2 })],
           ['+ 3-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 3, both: true })],
           ['+ 2-light both ways', () => setMode({ kind: 'placeHead', uid: m.uid, chain: c, lights: 2, both: true })],
+          ...(S.layout.crossings.length ? [['+ Crossing lights', () => setMode({ kind: 'xingLights', uid: m.uid, chain: c })]] : []),
         ]);
       });
 
@@ -473,7 +631,7 @@ function sideRun(side) {
     html(side, `<div class="${S.live?.bus.connected ? 'okbox' : 'warnbox'}">${S.live?.bus.connected ? 'Connected to the Pi. Sensors, signals and points are live.' : 'Connecting to Mosquitto on the Pi…'}</div>`);
     const lc = S.live?.ctl;
     if (lc?.hold) {
-      html(side, '<div class="warnbox">All signals are held at red. Shift-click each section that has a train in it, then release the signals.</div>');
+      html(side, '<div class="warnbox">All signals are held at red and trains are stopped. Press <b>Place on track</b> for each train below and click where its front is (shift-click any section with something else in it), then release the signals.</div>');
       const rb = document.createElement('button'); rb.className = 'btn primary'; rb.id = 'releaseBtn'; rb.textContent = 'Release signals';
       rb.onclick = () => { lc.hold = false; lc.update(); addLog('Signals released'); renderSide(); };
       side.append(rb);
@@ -493,33 +651,44 @@ function sideRun(side) {
   }
 
   html(side, '<h2>Trains</h2>');
+  if (ctl && S.layout.trains.length) {
+    const stopAll = document.createElement('button'); stopAll.className = 'btn red'; stopAll.textContent = 'Stop all trains';
+    stopAll.onclick = () => { ctl.stopAll(); renderSide(); };
+    side.append(stopAll);
+  }
   for (const tc of S.layout.trains) {
-    const st = S.sim?.world.trains.find((t) => t.cfg === tc);
-    const card = html(document.createElement('div'), `<h3><span class="dot" style="background:${tc.colour}"></span>${esc(tc.name)}<span class="muted" style="margin-left:auto">${tc.cars} cars · ${Math.round(trainLength(tc.cars) * 0.8)} cm</span></h3>`);
+    const st = ctl?.trains.get(tc.uid);
+    const card = html(document.createElement('div'), `<h3>${trainIcon(tc, { width: 92, cars: 1 })}<span>${esc(tc.name)}</span></h3><div class="muted" data-train-status="${esc(tc.uid)}">${esc(st?.status || '')}</div>`);
     card.className = 'card train-card';
-    if (S.runMode === 'sim' && st) {
-      html(card, `<div class="muted" data-train-status="${esc(tc.uid)}">${esc(st.status)} · ${(st.v * 0.8).toFixed(0)} cm/s</div>`);
+    if (st) {
       const r = document.createElement('div'); r.className = 'row';
-      const go = document.createElement('button'); go.className = 'btn small'; go.textContent = st.running ? 'Stop' : 'Go';
-      go.onclick = () => { st.running = !st.running; renderSide(); };
-      const rev = document.createElement('button'); rev.className = 'btn small'; rev.textContent = 'Reverse';
-      rev.onclick = () => { if (st.v < 1) st.reverse(); else toast('Stop the train before reversing.'); };
-      const del = document.createElement('button'); del.className = 'btn small red'; del.textContent = 'Remove';
-      del.onclick = () => { snapshot(); S.layout.trains = S.layout.trains.filter((x) => x !== tc); S.sim.world.removeTrain(st); changed(); S.simStale = false; renderAll(); };
-      r.append(go, rev, del);
+      for (const [mode, label] of [['auto', 'Auto'], ['manual', 'Manual']]) {
+        const b = document.createElement('button'); b.className = `btn small${st.mode === mode ? ' primary' : ''}`; b.textContent = label;
+        b.onclick = () => { ctl.setMode(tc.uid, mode); renderSide(); };
+        r.append(b);
+      }
+      const place = document.createElement('button'); place.className = 'btn small'; place.textContent = st.pos ? 'Re-place' : 'Place on track';
+      place.onclick = () => setMode({ kind: 'placeTrain', uid: tc.uid });
+      const turn = document.createElement('button'); turn.className = 'btn small'; turn.textContent = 'Turn round';
+      turn.title = 'The train is facing the other way from what the plan shows';
+      turn.disabled = !st.pos || st.v > 0.5;
+      turn.onclick = () => { ctl.reverseTrain(st); const sim = S.sim?.world.trains.find((t) => t.cfg === tc); if (sim) { sim.reverse(); sim.fwd = -sim.fwd; } };
+      r.append(place, turn);
       card.append(r);
-      const rng = document.createElement('input'); rng.type = 'range'; rng.min = 10; rng.max = 60; rng.value = tc.speed;
-      rng.title = 'Top speed';
-      rng.oninput = () => { tc.speed = +rng.value; };
-      card.append(rng);
-    } else html(card, `<div class="muted">NFC tag ${esc(tc.uid)}</div>`);
+      const lab = html(document.createElement('label'), st.mode === 'manual' ? 'Throttle (left = backwards)' : 'Cruising speed'); lab.className = 'field';
+      const rng = document.createElement('input'); rng.type = 'range';
+      if (st.mode === 'manual') { rng.min = -100; rng.max = 100; rng.value = st.throttle; rng.oninput = () => ctl.setThrottle(tc.uid, +rng.value); }
+      else { rng.min = 30; rng.max = 100; rng.value = tc.cruise ?? 70; rng.oninput = () => { tc.cruise = +rng.value; }; rng.onchange = () => changed(); }
+      lab.append(rng); card.append(lab);
+      if (st.mode === 'manual') {
+        const z = document.createElement('button'); z.className = 'btn small'; z.textContent = 'Stop';
+        z.onclick = () => { ctl.setThrottle(tc.uid, 0); renderSide(); };
+        card.append(z);
+      }
+    }
     side.append(card);
   }
-  if (S.runMode === 'sim') {
-    const add = document.createElement('button'); add.className = 'btn'; add.textContent = '+ Add train';
-    add.onclick = () => setMode({ kind: 'addTrain' });
-    side.append(add);
-  }
+  if (!S.layout.trains.length) html(side, '<p class="muted">Add trains on the Trains tab.</p>');
   if (ctl) {
     html(side, '<h2>Points</h2>');
     for (const [id, sw] of ctl.switches) {
@@ -531,6 +700,121 @@ function sideRun(side) {
       it.append(b); side.append(it);
     }
   }
+}
+
+function sideTrains(side) {
+  const ctl = activeCtl();
+  html(side, '<h2>Trains</h2>');
+  const add = document.createElement('button'); add.className = 'btn primary'; add.textContent = '+ Add train';
+  add.onclick = () => { snapshot(); const t = newTrain(S.layout.trains.length); S.layout.trains.push(t); S.trainSel = t.uid; changed(); S.simStale = true; renderAll(); };
+  side.append(add);
+  for (const tc of S.layout.trains) {
+    const sel = S.trainSel === tc.uid;
+    const card = html(document.createElement('div'), `<div style="cursor:pointer">${trainIcon(tc, { width: 260, cars: 3 })}</div><h3>${esc(tc.name)}<span class="muted" style="margin-left:auto">${tc.cars} vehicles · ${Math.round(trainLength(tc.cars) * 0.8)} cm</span></h3>`);
+    card.className = `card${sel ? ' sel' : ''}`;
+    card.firstChild.onclick = () => { S.trainSel = sel ? null : tc.uid; renderSide(); };
+    card.querySelector('h3').onclick = card.firstChild.onclick;
+    if (sel) trainEditor(card, tc, ctl);
+    side.append(card);
+  }
+  if (!S.layout.trains.length) html(side, '<p class="muted">Add each train you run. Give it an NFC tag so the layout knows which train is where, and pair its Powered Up hub so the Pi can drive it.</p>');
+}
+
+function trainEditor(card, tc, ctl) {
+  const edit = (fn) => { snapshot(); fn(); changed(); S.simStale = true; renderAll(); };
+  const field = (label, input) => { const w = html(document.createElement('label'), label); w.className = 'field'; w.append(input); card.append(w); return input; };
+  const name = field('Name', Object.assign(document.createElement('input'), { value: tc.name }));
+  name.onchange = () => edit(() => { tc.name = name.value.trim() || tc.name; });
+
+  html(card, '<div class="muted" style="margin:8px 0 4px;font-weight:600">Locomotive</div>');
+  const grid = document.createElement('div'); grid.className = 'palette';
+  for (const [k, info] of Object.entries(LOCO_TYPES)) {
+    const b = html(document.createElement('button'), `${locoIcon(k, tc.colour, 64)}<span>${esc(info.name)}</span>`);
+    b.className = 'piece-btn'; b.title = info.example;
+    if (tc.type === k) b.style.borderColor = 'var(--accent2)';
+    b.onclick = () => edit(() => { tc.type = k; });
+    grid.append(b);
+  }
+  card.append(grid);
+
+  const row = document.createElement('div'); row.className = 'row';
+  const cars = Object.assign(document.createElement('select'), {});
+  for (let n = 1; n <= 8; n++) cars.append(new Option(`${n} vehicle${n > 1 ? 's' : ''}`, n, false, tc.cars === n));
+  cars.onchange = () => edit(() => { tc.cars = +cars.value; });
+  const ct = document.createElement('select');
+  for (const [k, v] of Object.entries(CAR_TYPES)) ct.append(new Option(v, k, false, tc.carType === k));
+  ct.onchange = () => edit(() => { tc.carType = ct.value; });
+  const col = Object.assign(document.createElement('input'), { type: 'color', value: tc.colour, title: 'Colour' });
+  col.onchange = () => edit(() => { tc.colour = col.value; });
+  row.append(cars, ct, col); card.append(row);
+
+  // NFC tag
+  html(card, '<div class="muted" style="margin:10px 0 2px;font-weight:600">NFC tag</div>');
+  const tagRow = document.createElement('div'); tagRow.className = 'row';
+  const tag = Object.assign(document.createElement('input'), { value: tc.tag || '', placeholder: 'e.g. 04A1B2C3D4E580', style: 'flex:1;min-width:0;padding:5px 7px;border:1px solid var(--line);border-radius:6px' });
+  tag.onchange = () => edit(() => { tc.tag = tag.value.trim().toUpperCase(); });
+  const read = document.createElement('button'); read.className = 'btn small';
+  read.textContent = S.pairTag?.uid === tc.uid ? 'Waiting…' : 'Read tag';
+  read.disabled = !ctl;
+  read.onclick = () => { S.pairTag = { uid: tc.uid, since: ctl.now() }; toast(S.runMode === 'sim' ? 'In the simulation tags are made up; this one takes the next unknown tag a reader sees.' : 'Run the train slowly over any NFC reader (or hold the loco on one).'); renderSide(); };
+  tagRow.append(tag, read); card.append(tagRow);
+
+  // Powered Up hub
+  html(card, '<div class="muted" style="margin:10px 0 2px;font-weight:600">Powered Up hub</div>');
+  const hs = ctl?.hubs.get(hubAddr(tc, S.runMode === 'sim'));
+  html(card, `<div class="kv"><b>Hub</b><span>${tc.hub ? `${esc(tc.hubName || 'Hub')} <span class="muted">${esc(tc.hub)}</span>` : (S.runMode === 'sim' ? '<span class="muted">simulated hub</span>' : '<span class="muted">not paired</span>')}</span>${hs ? `<b>Battery</b><span>${hs.bat ?? '?'}%${hs.connected ? '' : ' · not connected'}</span>` : ''}</div>`);
+  const hubRow = document.createElement('div'); hubRow.className = 'row';
+  const find = document.createElement('button'); find.className = 'btn small'; find.textContent = 'Find hubs';
+  find.disabled = !ctl;
+  find.onclick = () => { ctl.scanHubs(); S.scanFor = tc.uid; toast('Switch the hub on and press its green button. Scanning for 10 seconds…'); };
+  hubRow.append(find);
+  if (tc.hub) {
+    const un = document.createElement('button'); un.className = 'btn small'; un.textContent = 'Unpair';
+    un.onclick = () => edit(() => { tc.hub = ''; tc.hubName = ''; });
+    hubRow.append(un);
+  }
+  card.append(hubRow);
+  if (ctl && S.scanFor === tc.uid) {
+    const used = new Set(S.layout.trains.map((t) => t.hub));
+    const found = [...ctl.found.values()].filter((h) => !used.has(h.addr));
+    if (!found.length) html(card, '<div class="muted">No hubs found yet.</div>');
+    for (const h of found) {
+      const it = html(document.createElement('div'), `<span class="grow">${esc(h.name)} <span class="muted">${esc(h.kind || '')} · ${esc(h.addr)} · ${h.rssi} dBm</span></span>`); it.className = 'item';
+      const b = document.createElement('button'); b.className = 'btn small primary'; b.textContent = 'Pair';
+      b.onclick = () => { S.scanFor = null; edit(() => { tc.hub = h.addr; tc.hubName = h.name; }); };
+      it.append(b); card.append(it);
+    }
+  }
+  const mrow = document.createElement('div'); mrow.className = 'row';
+  const port = document.createElement('select');
+  for (const pt of ['A', 'B']) port.append(new Option(`Motor on port ${pt}`, pt, false, (tc.port || 'A') === pt));
+  port.onchange = () => edit(() => { tc.port = port.value; });
+  const invL = html(document.createElement('label'), ''); const inv = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !!tc.invert });
+  inv.onchange = () => edit(() => { tc.invert = inv.checked; });
+  invL.append(inv, document.createTextNode(' motor runs backwards'));
+  mrow.append(port, invL); card.append(mrow);
+
+  // driving
+  html(card, '<div class="muted" style="margin:10px 0 2px;font-weight:600">Driving</div>');
+  const drow = document.createElement('div'); drow.className = 'row';
+  for (const [mode, label] of [['auto', 'Automatic'], ['manual', 'Manual']]) {
+    const b = document.createElement('button'); b.className = `btn small${(tc.mode || 'auto') === mode ? ' primary' : ''}`; b.textContent = label;
+    b.onclick = () => edit(() => { tc.mode = mode; ctl?.setMode(tc.uid, mode); });
+    drow.append(b);
+  }
+  const stL = html(document.createElement('label'), ''); const stc = Object.assign(document.createElement('input'), { type: 'checkbox', checked: tc.stations !== false });
+  stc.onchange = () => edit(() => { tc.stations = stc.checked; });
+  stL.append(stc, document.createTextNode(' stops at stations'));
+  drow.append(stL); card.append(drow);
+  html(card, '<div class="muted">Automatic: the train drives itself, obeying signals and calling at stations. Manual: you drive it from the Run tab and a red signal still stops it.</div>');
+  const cr = field(`Cruising speed (${tc.cruise ?? 70}%)`, Object.assign(document.createElement('input'), { type: 'range', min: 30, max: 100, value: tc.cruise ?? 70 }));
+  cr.onchange = () => edit(() => { tc.cruise = +cr.value; });
+  const sp = field(`Simulation: top speed ${Math.round((tc.speed || 34) * 0.8)} cm/s`, Object.assign(document.createElement('input'), { type: 'range', min: 15, max: 60, value: tc.speed || 34 }));
+  sp.onchange = () => edit(() => { tc.speed = +sp.value; });
+
+  const del = document.createElement('button'); del.className = 'btn small red'; del.textContent = 'Delete train';
+  del.onclick = () => edit(() => { S.layout.trains = S.layout.trains.filter((t) => t !== tc); });
+  card.append(del);
 }
 
 async function sideSystem(side) {
@@ -547,6 +831,7 @@ async function sideSystem(side) {
     up.disabled = !p.update?.latest || p.update.latest === p.version;
     up.onclick = () => piUpdate('apply');
     r.append(chk, up); side.append(r);
+    if (p.reboot_needed) html(side, `<div class="warnbox">${esc(p.reboot_needed)}.</div>`);
     html(side, `<h2>Firmware on the Pi</h2><div class="kv"><b>Module</b><span>${esc(p.firmware?.module?.version || 'none')}</span><b>Bridge</b><span>${esc(p.firmware?.bridge?.version || 'none')}</span></div>`);
   }
   html(side, '<h2>Modules</h2>');
@@ -674,7 +959,9 @@ function deleteSelected() {
     m.servos = m.servos.filter((s) => s.piece !== id);
     m.chains = m.chains.map((ch) => ch.filter((h) => h.at.id !== id));
   }
-  S.layout.trains = S.layout.trains.filter((t) => t.at.id !== id);
+  for (const t of S.layout.trains) if (t.at?.id === id) t.at = null;
+  S.layout.platforms = S.layout.platforms.filter((x) => x.at.id !== id);
+  S.layout.crossings = S.layout.crossings.filter((x) => x.at.id !== id);
   S.sel = { piece: null, conn: S.track.openConns()[0] ? `${S.track.openConns()[0].id}:${S.track.openConns()[0].k}` : null };
   changed(); renderAll();
 }
@@ -755,8 +1042,11 @@ function onClick(p, e) {
       if (d < 4 && (!bestC || d < bestC.d)) bestC = { c, d };
     }
     if (bestC) { S.sel.conn = `${bestC.c.id}:${bestC.c.k}`; renderHandles(); return; }
+    const hitObj = hitScenery(p);
+    if (hitObj) { S.sel.obj = hitObj; S.sel.piece = null; renderAll(); return; }
     const near = S.track.nearest(p.x, p.y, 4.5);
     S.sel.piece = near ? near.id : null;
+    S.sel.obj = null;
     renderAll();
   } else if (S.tab === 'modules') {
     const hit = S.layout.modules.find((mm) => Math.abs(mm.x - p.x) < 9 && Math.abs(mm.y - p.y) < 4.5);
@@ -780,6 +1070,20 @@ function onClick(p, e) {
 
 function setMode(m) { S.mode = m; updateHint(); }
 
+function hitScenery(p) {
+  for (const x of S.layout.crossings) {
+    if (!S.track.piece(x.at.id)) continue;
+    const q = S.track.pose(x.at);
+    if (Math.hypot(q.x - p.x, q.y - p.y) < 8 && Math.hypot(q.x - p.x, q.y - p.y) > 2.5) return { kind: 'crossing', uid: x.uid };
+  }
+  for (const pl of S.layout.platforms) {
+    if (!S.track.piece(pl.at.id)) continue;
+    const pts = offsetPtsSide(sceneryPath(pl.at, pl.len || 96), (pl.side || 1) * 8.4);
+    if (pts.some((q) => Math.hypot(q.x - p.x, q.y - p.y) < 3.6)) return { kind: 'platform', uid: pl.uid };
+  }
+  return null;
+}
+
 function placeClick(p) {
   const m = S.mode;
   const mod = S.layout.modules.find((x) => x.uid === m.uid);
@@ -798,11 +1102,51 @@ function placeClick(p) {
     const cross = hx * (p.y - pose.y) - hy * (p.x - pose.x);   // < 0: click is left of the path direction
     snapshot();
     (mod.chains[m.chain] ||= []).push({ at: { id: near.id, p: near.p, s: +near.s.toFixed(2) }, dir: cross < 0 ? 1 : -1, lights: m.lights, both: !!m.both });
-  } else if (m.kind === 'linkServo') {
-    const near = S.track.nearest(p.x, p.y, 8, (pc) => PIECES[pc.t].isSwitch);
-    if (!near) return toast('Click a set of points.');
+  } else if (m.kind === 'linkServo' || m.kind === 'xingLights') {
+    const xing = S.layout.crossings.find((x) => S.track.piece(x.at.id) && Math.hypot(S.track.pose(x.at).x - p.x, S.track.pose(x.at).y - p.y) < 12);
+    if (m.kind === 'xingLights') {
+      if (!xing) return toast('Click a level crossing.');
+      snapshot();
+      (mod.chains[m.chain] ||= []).push({ xing: xing.uid, at: { ...xing.at } });
+    } else if (xing) {
+      snapshot();
+      mod.servos.push({ crossing: xing.uid, at: { ...xing.at }, invert: false });
+    } else {
+      const near = S.track.nearest(p.x, p.y, 8, (pc) => PIECES[pc.t].isSwitch);
+      if (!near) return toast('Click a set of points or a level crossing.');
+      snapshot();
+      mod.servos.push({ piece: near.id, invert: false });
+    }
+  } else if (m.kind === 'placePlatform' || m.kind === 'placeCrossing') {
+    const near = S.track.nearest(p.x, p.y, 14);
+    if (!near) return toast('Click on or beside the track.');
+    const pose = S.track.pose(near);
+    const hx = Math.cos(pose.h * Math.PI / 180), hy = Math.sin(pose.h * Math.PI / 180);
+    const cross = hx * (p.y - pose.y) - hy * (p.x - pose.x);
     snapshot();
-    mod.servos.push({ piece: near.id, invert: false });
+    const at = { id: near.id, p: near.p, s: +near.s.toFixed(2) };
+    if (m.kind === 'placePlatform') {
+      const last = S.layout.platforms[S.layout.platforms.length - 1];
+      const pl = { uid: `p${Date.now().toString(36)}`, station: last?.station || 'Station', at, len: 96, side: cross > 0 ? 1 : -1, dwell: 8 };
+      S.layout.platforms.push(pl); S.sel.obj = { kind: 'platform', uid: pl.uid };
+    } else {
+      const x = { uid: `x${Date.now().toString(36)}`, name: '', at };
+      S.layout.crossings.push(x); S.sel.obj = { kind: 'crossing', uid: x.uid };
+    }
+    S.sel.piece = null;
+  } else if (m.kind === 'placeTrain') {
+    const near = S.track.nearest(p.x, p.y, 8);
+    if (!near) return toast('Click on the track.');
+    const tc = S.layout.trains.find((t) => t.uid === m.uid);
+    const pos = { id: near.id, p: near.p, s: +near.s.toFixed(2), dir: 1 };
+    tc.at = { id: pos.id, p: pos.p, s: pos.s }; tc.dir = 1;
+    if (S.runMode === 'sim' && S.sim) {
+      const sim = S.sim.world.trains.find((t) => t.cfg === tc);
+      if (sim) { sim.placeAt(pos); sim.fwd = 1; sim.v = 0; sim.crashed = false; } else S.sim.world.addTrain(tc);
+    }
+    activeCtl()?.placeTrain(tc.uid, pos);
+    S.mode = null; changed(); S.simStale = false; renderAll();
+    return;
   } else if (m.kind === 'addTrain') {
     const near = S.track.nearest(p.x, p.y, 8);
     if (!near) return toast('Click on the track.');
@@ -841,17 +1185,23 @@ function startRun() {
     const bus = new LocalBus();
     tapLog(bus);
     const world = new SimWorld(S.track, S.layout);
-    const ctl = new Controller(bus, S.track, S.layout, { clock: () => world.time });
+    world.attachBus(bus);
+    const ctl = new Controller(bus, S.track, S.layout, { clock: () => world.time, sim: true });
     clearInterval(ctl.timer);
     ctl.on(ctlEvent);
     ctl.on((ev) => { if (ev.type === 'manualSwitch') world.switches.set(ev.piece, ev.pos); });
-    world.on((ev) => { if (ev.type === 'trailed') addLog(`${ev.train} pushed points #${ev.piece} over (trailed)`, 'warn'); });
+    world.on((ev) => {
+      if (ev.type === 'trailed') addLog(`${ev.train} pushed points #${ev.piece} over (trailed)`, 'warn');
+      if (ev.type === 'spad') addLog(`${ev.train} passed signal ${ev.signal} at danger`, 'warn');
+      if (ev.type === 'collision') toast(`Collision: ${ev.a} and ${ev.b}. Re-place them to carry on.`, 'warn');
+      if (ev.type === 'buffer') addLog(`${ev.train} hit the buffer stop`, 'warn');
+    });
     const modules = S.layout.modules.map((m) => new SimModule(world, bus, m));
     world.modules = modules;
     for (const tc of S.layout.trains) {
+      if (!tc.at || !S.track.piece(tc.at.id)) continue;
       world.addTrain(tc);
-      const sec = ctl.sec.sectionAt(tc.at.id, tc.at.p, tc.at.s);
-      ctl.setOccupied(sec, ctl.occ[sec] + 1, tc.name);
+      ctl.placeTrain(tc.uid, { ...tc.at, dir: tc.dir || 1 });
     }
     S.sim = { bus, world, ctl, modules, acc: 0 };
     ctl.update();
@@ -879,6 +1229,18 @@ function loadMqtt() {
 
 function ctlEvent(ev) {
   if (ev.type === 'log') addLog(ev.msg, ev.level);
+  const ctl = activeCtl();
+  if (S.pairTag && ctl) {
+    const used = new Set(S.layout.trains.map((t) => t.tag).filter(Boolean));
+    const hit = ctl.tags.find((t) => t.at >= S.pairTag.since && !used.has(t.uid));
+    if (hit) {
+      const tc = S.layout.trains.find((t) => t.uid === S.pairTag.uid);
+      S.pairTag = null;
+      if (tc) { snapshot(); tc.tag = hit.uid; changed(); toast(`${tc.name} now has NFC tag ${hit.uid} (read at ${hit.where}).`); }
+      renderSide();
+    }
+  }
+  if (S.scanFor && S.tab === 'trains' && ev.type === 'update' && ctl?.found.size !== S.foundShown) { S.foundShown = ctl.found.size; renderSide(); }
 }
 
 function tapLog(bus) {
@@ -916,12 +1278,14 @@ function frame(now) {
         left -= h;
       }
     }
-    renderTrack(); renderAccessories(); renderDynamic();
-    if (now - lastSide > 700) {
+    renderScenery(); renderTrack(); renderAccessories(); renderDynamic();
+    if (now - lastSide > 500) {
       lastSide = now;
+      const ctl = activeCtl();
       document.querySelectorAll('[data-train-status]').forEach((d) => {
-        const st = S.sim?.world.trains.find((t) => t.cfg.uid === d.dataset.trainStatus);
-        if (st) d.textContent = `${st.status} · ${(st.v * 0.8).toFixed(0)} cm/s`;
+        const st = ctl?.trains.get(d.dataset.trainStatus);
+        const sim = S.sim?.world.trains.find((t) => t.cfg.uid === d.dataset.trainStatus);
+        if (st) d.textContent = `${st.status}${sim ? ` · ${(sim.v * 0.8).toFixed(0)} cm/s` : ''}`;
       });
     }
   }
@@ -933,7 +1297,7 @@ function frame(now) {
 document.querySelectorAll('#tabs button').forEach((b) => {
   b.onclick = () => {
     S.tab = b.dataset.tab; S.mode = null;
-    if ((S.tab === 'run' || S.tab === 'system') && (!activeCtl() || S.simStale)) { startRun(); if (S.runMode === 'sim') S.running = true; }
+    if ((S.tab === 'run' || S.tab === 'system' || S.tab === 'trains') && (!activeCtl() || S.simStale)) { startRun(); if (S.runMode === 'sim') S.running = true; }
     if (S.tab === 'system') refreshPi();
     if (S.tab === 'run') { $('#log').replaceChildren(); S.log.slice(-80).forEach((l) => { const d = document.createElement('div'); d.innerHTML = `<span class="t">${esc(l.time)}</span><span class="${l.level === 'warn' ? 'warn' : ''}">${esc(l.msg)}</span>`; $('#log').append(d); }); }
     renderAll();

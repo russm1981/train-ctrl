@@ -1,0 +1,15 @@
+[Unit]
+Description=train-ctrl hub service (LEGO Powered Up over Bluetooth)
+After=bluetooth.service mosquitto.service
+Wants=bluetooth.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/train-ctrl/current/pi/train_hubs.py
+Restart=always
+RestartSec=5
+User=train
+Group=train
+SupplementaryGroups=bluetooth
+
+[Install]
+WantedBy=multi-user.target

@@ -24,7 +24,7 @@ export class View {
     this.svg = svg;
     this.world = svg.querySelector('#world');
     this.layers = {};
-    for (const id of ['Sections', 'Track', 'Cables', 'Acc', 'Trains', 'Handles']) this.layers[id.toLowerCase()] = svg.querySelector(`#l${id}`);
+    for (const id of ['Sections', 'Scenery', 'Track', 'Crossings', 'Cables', 'Acc', 'Trains', 'Handles']) this.layers[id.toLowerCase()] = svg.querySelector(`#l${id}`);
     this.grid = svg.querySelector('#gridRect');
     this.cx = 0; this.cy = 0; this.scale = 3;
     this.apply();

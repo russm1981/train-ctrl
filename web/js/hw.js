@@ -25,9 +25,12 @@ export function moduleHw(track, mod) {
   const heads = [], chainPixels = [];
   // Signals are daisy-chained: pixel offsets follow the order along the chain.
   // A signal facing both ways is two heads back to back on one post, wired one after the other.
+  // Level-crossing lights are 2 pixels in the chain, flashing together while the crossing is closed.
+  const xlights = [];
   (mod.chains || [[], []]).forEach((chain, c) => {
     let off = 0;
     chain.forEach((h, pos) => {
+      if (h.xing) { xlights.push({ chain: c, offset: off, pos, xing: h.xing, at: h.at }); off += 2; return; }
       heads.push({ chain: c, offset: off, pos, twin: h.both ? 0 : null, head: h, postDir: h.dir });
       off += h.lights;
       if (h.both) {
@@ -56,7 +59,7 @@ export function moduleHw(track, mod) {
       chain: { 0: { n: chainPixels[0] }, 1: { n: chainPixels[1] } },
     },
   };
-  return { sensors, sites, nfcSite, heads, chainPixels, warnings, cfg };
+  return { sensors, sites, nfcSite, heads, xlights, chainPixels, warnings, cfg };
 }
 
 // Cable runs from the module to each accessory, as straight-line distances.
@@ -69,6 +72,7 @@ export function cableRuns(track, mod, hw) {
   };
   hw.sensors.forEach((s, i) => add('ir', track.pose(s.pos), `IR ${i + 1}`));
   (mod.servos || []).forEach((sv, i) => {
+    if (sv.crossing) { if (sv.at) add('servo', track.pose(sv.at), `Barrier ${i + 1}`); return; }
     const pc = track.piece(sv.piece);
     if (pc) add('servo', track.pose({ id: pc.id, p: 0, s: 6 }), `Servo ${i + 1}`);
   });
