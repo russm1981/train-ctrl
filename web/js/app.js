@@ -447,6 +447,17 @@ function sideRun(side) {
     side.append(r);
   } else {
     html(side, `<div class="${S.live?.bus.connected ? 'okbox' : 'warnbox'}">${S.live?.bus.connected ? 'Connected to the Pi. Sensors, signals and points are live.' : 'Connecting to Mosquitto on the Pi…'}</div>`);
+    const lc = S.live?.ctl;
+    if (lc?.hold) {
+      html(side, '<div class="warnbox">All signals are held at red. Shift-click each section that has a train in it, then release the signals.</div>');
+      const rb = document.createElement('button'); rb.className = 'btn primary'; rb.id = 'releaseBtn'; rb.textContent = 'Release signals';
+      rb.onclick = () => { lc.hold = false; lc.update(); addLog('Signals released'); renderSide(); };
+      side.append(rb);
+    } else if (lc) {
+      const hb = document.createElement('button'); hb.className = 'btn'; hb.textContent = 'Hold all signals at red';
+      hb.onclick = () => { lc.hold = true; lc.update(); addLog('All signals held at red', 'warn'); renderSide(); };
+      side.append(hb);
+    }
   }
   const ctl = activeCtl();
   if (ctl) {
@@ -824,7 +835,7 @@ function startRun() {
     loadMqtt().then(() => {
       const bus = new MqttBus(S.pi.mqtt_ws || `ws://${location.hostname}:9001`, () => renderSide());
       tapLog(bus);
-      const ctl = new Controller(bus, S.track, S.layout);
+      const ctl = new Controller(bus, S.track, S.layout, { hold: true });
       ctl.on(ctlEvent);
       const sensors = new Map();
       bus.subscribe('train/module/+/sensor/+', (t, p) => { const x = t.split('/'); sensors.set(`${x[2]}:${x[4]}`, p); });

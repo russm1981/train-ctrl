@@ -16,6 +16,7 @@ export class Controller {
     this.layout = layout;
     this.now = opts.clock || (() => performance.now() / 1000);
     this.autoRoute = true;
+    this.hold = !!opts.hold;    // all signals red until the operator has marked where trains are
     this.listeners = [];
     this.switches = new Map();
     for (const pc of layout.pieces) if (PIECES[pc.t].isSwitch) this.switches.set(pc.id, { pos: pc.st || 0, moving: false });
@@ -221,11 +222,11 @@ export class Controller {
     }
     // pass 2: caution if the next signal is red or the line ends
     for (const h of this.heads) {
-      let a = h.red ? 'R' : h.blk.dead || (h.blk.next && h.blk.next.red) ? 'A' : 'G';
+      let a = this.hold || h.red ? 'R' : h.blk.dead || (h.blk.next && h.blk.next.red) ? 'A' : 'G';
       if (h.head.lights === 2 && a === 'A') a = 'G';
       h.aspect = a;
     }
-    if (this.autoRoute) this.route();
+    if (this.autoRoute && !this.hold) this.route();
     this.sendPixels();
     for (const fn of this.listeners) fn({ type: 'update' });
   }
