@@ -398,7 +398,7 @@ function sideModules(side) {
         ['Move on plan', () => setMode({ kind: 'moveModule', uid: m.uid })],
         ['Send settings to module', () => pushCfg(m, hw)],
         ['Identify', () => activeBus()?.publish(`train/module/${modId(m)}/cmd/ident`, { ms: 5000 })],
-        ['Delete module', () => { if (confirm(`Delete ${modId(m)}?`)) { snapshot(); S.layout.modules = S.layout.modules.filter((x) => x !== m); changed(); renderAll(); } }],
+        ['Delete module', () => { snapshot(); S.layout.modules = S.layout.modules.filter((x) => x !== m); changed(); renderAll(); toast(`Deleted ${modId(m)}. Ctrl+Z to undo.`); }],
       ]);
     }
     side.append(card);
@@ -914,9 +914,9 @@ document.addEventListener('click', () => $('#fileMenu').classList.remove('open')
 $('#fileMenu').addEventListener('click', (e) => {
   const act = e.target.dataset.act;
   if (!act) return;
-  if (S.dirty && act !== 'export' && !confirm('Replace the current layout? Unsaved changes will be lost.')) return;
-  if (act === 'new') { setLayout(emptyLayout()); changed(); }
-  else if (act.startsWith('tpl-')) { setLayout(TEMPLATES[act.slice(4)]()); changed(); }
+  // no confirm() (it is blocked in sandboxed views): Ctrl+Z brings the old layout back
+  if (act === 'new') { snapshot(); setLayout(emptyLayout(), { keepUndo: true }); changed(); toast('New layout. Ctrl+Z brings back the previous one.'); }
+  else if (act.startsWith('tpl-')) { snapshot(); setLayout(TEMPLATES[act.slice(4)](), { keepUndo: true }); changed(); }
   else if (act === 'export') {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([JSON.stringify(S.layout, null, 1)], { type: 'application/json' }));
@@ -927,7 +927,7 @@ $('#fileMenu').addEventListener('click', (e) => {
 $('#importFile').onchange = async () => {
   const f = $('#importFile').files[0];
   if (!f) return;
-  try { setLayout(JSON.parse(await f.text())); changed(); } catch (err) { toast(`Could not read that file: ${err.message}`, 'warn'); }
+  try { snapshot(); setLayout(JSON.parse(await f.text()), { keepUndo: true }); changed(); } catch (err) { toast(`Could not read that file: ${err.message}`, 'warn'); }
 };
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
