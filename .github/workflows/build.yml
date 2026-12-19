@@ -60,6 +60,7 @@ jobs:
           cp firmware/module/.pio/build/module/firmware.bin dist/pkg/firmware/module.bin
           cp firmware/bridge/.pio/build/bridge/firmware.bin dist/pkg/firmware/bridge.bin
           echo "$V" > dist/pkg/VERSION
+          printf '{"version":"%s","commit":"%s","built":"%s"}' "$V" "${GITHUB_SHA::7}" "$(date -u +'%Y-%m-%d %H:%M UTC')" > dist/pkg/web/version.json
           python - <<PY
           import hashlib, json, pathlib
           fw = pathlib.Path("dist/pkg/firmware")

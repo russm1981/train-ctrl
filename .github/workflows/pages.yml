@@ -54,6 +54,7 @@ jobs:
           }
           JSON
           done
+          printf '{"version":"%s","commit":"%s","built":"%s"}' "$V" "${GITHUB_SHA::7}" "$(date -u +'%Y-%m-%d %H:%M UTC')" > _site/app/version.json
           touch _site/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

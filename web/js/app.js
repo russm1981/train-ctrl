@@ -1111,6 +1111,7 @@ function trainEditor(card, tc, ctl) {
 }
 
 async function sideSystem(side) {
+  html(side, `<h2>This app</h2><div class="kv"><b>Version</b><span>${S.build ? `${esc(S.build.version)} (${esc(S.build.commit)})` : 'development copy'}</span>${S.build ? `<b>Built</b><span>${esc(S.build.built)}</span>` : ''}</div>`);
   html(side, '<h2>Pi</h2>');
   if (!S.pi) {
     html(side, '<div class="warnbox">This page is not being served by a Pi, so you are seeing the simulation. Install train-ctrl on the Pi and open <b>http://&lt;pi-address&gt;/</b> to get updates and live modules.</div>');
@@ -1641,6 +1642,11 @@ window.addEventListener('beforeunload', (e) => { if (S.dirty && S.pi) { e.preven
 // ---------------------------------------------------------------------------
 // start-up: on the Pi, load its layout; otherwise this browser's copy or the example
 (async function init() {
+  // which build of the app this is (written by the GitHub workflows; absent when run from a checkout)
+  try {
+    const r = await fetch('version.json', { cache: 'no-store' });
+    if (r.ok) { S.build = await r.json(); $('#buildStamp').textContent = `v${S.build.version} · ${S.build.commit}`; $('#buildStamp').title = `Built ${S.build.built}`; }
+  } catch { /* no stamp */ }
   await refreshPi();
   let layout = null;
   if (S.pi) {
