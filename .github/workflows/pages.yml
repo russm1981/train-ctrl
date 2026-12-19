@@ -1,0 +1,70 @@
+name: pages
+
+# Builds the setup site: the guide (site/), the simulator (web/ at /app/) and
+# browser-flashable firmware images for ESP Web Tools.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('firmware/*/platformio.ini') }}
+      - name: Build firmware
+        run: |
+          V="$(cat VERSION)"
+          export PLATFORMIO_BUILD_FLAGS="-DFW_VERSION=\\\"$V\\\""
+          pip install -q platformio
+          pio run -d firmware/module
+          pio run -d firmware/bridge
+      - name: Assemble site
+        run: |
+          V="$(cat VERSION)"
+          mkdir -p _site/app _site/firmware
+          cp -r site/* _site/
+          cp -r web/* _site/app/
+          cp firmware/module/.pio/build/module/firmware.factory.bin _site/firmware/module-factory.bin
+          cp firmware/bridge/.pio/build/bridge/firmware.factory.bin _site/firmware/bridge-factory.bin
+          for f in module bridge; do
+            NAME=$([ $f = module ] && echo "train-ctrl module (ESP32-S3 Feather)" || echo "train-ctrl bridge (XIAO ESP32S3)")
+            cat > _site/firmware/$f.json <<JSON
+          {
+            "name": "$NAME",
+            "version": "$V",
+            "new_install_prompt_erase": true,
+            "builds": [{ "chipFamily": "ESP32-S3", "parts": [{ "path": "$f-factory.bin", "offset": 0 }] }]
+          }
+          JSON
+          done
+          touch _site/.nojekyll
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: _site }
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

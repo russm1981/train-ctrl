@@ -11,6 +11,8 @@ modules around it and running it, either in simulation or live.
    servos, signal LEDs                pairing                      web server, updater   simulator, controller
 ```
 
+**Setup site:** https://russm1981.github.io/train-ctrl/ (setup guide, simulator, firmware flashing from the browser and a config generator). It is rebuilt from `site/` and `web/` on every push to `main`.
+
 ## What's here
 
 | Folder | What |
@@ -20,6 +22,7 @@ modules around it and running it, either in simulation or live.
 | `firmware/module` | Module firmware (PlatformIO) |
 | `firmware/bridge` | Bridge firmware (PlatformIO) |
 | `firmware/PROTOCOL.md` | The radio protocol. `firmware/README.md` has the MQTT topics and module settings |
+| `site/` | The GitHub Pages setup guide; `.github/workflows/pages.yml` adds the simulator and flashable firmware |
 | `tests/` | Headless geometry and simulation test (`node tests/sim.test.mjs`) |
 
 ## The app

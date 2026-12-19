@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up train-ctrl</title>
+<meta name="description" content="Set up train-ctrl, DIY wireless automation for LEGO trains: try the simulator, flash module and bridge firmware from the browser, prepare the Raspberry Pi and generate its config.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--red:#d01012;--blue:#0055bf;--yellow:#f2cd37;--green:#237841;--bg:light-dark(#fff,#111317);--ink:light-dark(#1b1d21,#eceef1);--muted:light-dark(#5d646e,#a4abb5);--line:light-dark(#e2e4e0,#2c3038);--card:light-dark(#f5f6f3,#1a1d22);--code:light-dark(#1b1d21,#0b0c0e)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Figtree,system-ui,sans-serif;overflow-x:clip}
+a{color:var(--blue)}h1,h2,h3{line-height:1.1;margin:0}
+.wrap{max-width:1180px;margin:0 auto;padding:0 20px}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font:14px ui-monospace,Menlo,Consolas,monospace}
+button,input,select{font:inherit}
+.btn{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 18px;border-radius:10px;border:2px solid transparent;font-weight:800;text-decoration:none;cursor:pointer}
+.btn.y{background:var(--yellow);color:#1b1d21}.btn.w{background:#fff;color:var(--red)}.btn.o{border-color:currentColor;color:inherit;background:transparent}
+:focus-visible{outline:3px solid var(--yellow);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.hero{background:var(--red);color:#fff;padding:28px 0 0}
+.hero nav{display:flex;align-items:center;gap:14px;font-weight:800}
+.brick{width:26px;height:18px;border-radius:3px;background:#fff;position:relative}
+.brick::before,.brick::after{content:"";position:absolute;top:-5px;width:8px;height:6px;border-radius:2px 2px 0 0;background:#fff}
+.brick::before{left:3px}.brick::after{right:3px}
+.hero nav a{color:#fff;margin-left:auto;font-weight:600}
+.hgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:32px;align-items:center;padding:34px 0 40px}
+.hero h1{font-size:clamp(34px,5vw,52px);font-weight:800}
+.hero p{font-size:18px;max-width:34em;opacity:.95}
+.cta{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+.flow{width:100%;height:auto}
+@media(max-width:820px){.hgrid{grid-template-columns:minmax(0,1fr)}}
+</style>
+<header class="hero">
+  <div class="wrap">
+    <nav><span class="brick"></span>train-ctrl<a href="https://github.com/russm1981/train-ctrl">GitHub repository</a></nav>
+    <div class="hgrid">
+      <div>
+        <h1>Wireless signals, points and train detection for LEGO trains</h1>
+        <p>Battery modules beside the track report every train and drive the points and signals. A Raspberry Pi links them to a tablet, where you design the layout and run it. This page gets you from a box of parts to a running layout.</p>
+        <div class="cta">
+          <a class="btn y" href="app/">Try the simulator</a>
+          <a class="btn o" href="#flash">Flash firmware</a>
+          <a class="btn o" href="#pi">Set up the Pi</a>
+        </div>
+      </div>
+      <svg class="flow" viewBox="0 0 640 300" role="img" aria-label="Modules talk by ESP-NOW radio to the bridge, which is wired to the Pi; tablets connect to the Pi over Wi-Fi">
+        <g fill="none" stroke="#fff" stroke-width="3" stroke-dasharray="6 7" opacity=".9">
+          <path d="M150 80 C230 80 230 150 300 150"/><path d="M150 220 C230 220 230 150 300 150"/>
+          <path d="M392 150 H452"/><path d="M548 150 C580 150 580 90 600 70" stroke-dasharray="2 8"/><path d="M548 150 C580 150 580 210 600 230" stroke-dasharray="2 8"/>
+        </g>
+        <g font-family="Figtree,sans-serif" font-weight="800" fill="#1b1d21" font-size="14" text-anchor="middle">
+          <g><rect x="40" y="48" width="110" height="64" rx="8" fill="#fff"/><circle cx="68" cy="44" r="0"/><text x="95" y="78">Module</text><text x="95" y="96" font-weight="400" font-size="12">sensors · NFC</text></g>
+          <g><rect x="40" y="188" width="110" height="64" rx="8" fill="#fff"/><text x="95" y="218">Module</text><text x="95" y="236" font-weight="400" font-size="12">points · signals</text></g>
+          <g><rect x="300" y="120" width="92" height="60" rx="8" fill="#f2cd37"/><text x="346" y="148">Bridge</text><text x="346" y="166" font-weight="400" font-size="12">XIAO S3</text></g>
+          <g><rect x="452" y="112" width="96" height="76" rx="8" fill="#fff"/><text x="500" y="144">Pi</text><text x="500" y="162" font-weight="400" font-size="12">Zero 2 W</text><text x="500" y="178" font-weight="400" font-size="12">web + MQTT</text></g>
+        </g>
+        <g fill="#fff"><rect x="600" y="40" width="34" height="50" rx="5"/><rect x="600" y="208" width="34" height="50" rx="5"/></g>
+        <g font-family="Figtree,sans-serif" fill="#fff" font-size="12" font-weight="600">
+          <text x="196" y="140">ESP-NOW</text><text x="398" y="140">UART</text><text x="560" y="30">tablet / PC</text>
+        </g>
+        <g fill="#fff"><circle cx="58" cy="44" r="4"/><circle cx="76" cy="44" r="4"/><circle cx="94" cy="44" r="4"/><circle cx="58" cy="184" r="4"/><circle cx="76" cy="184" r="4"/><circle cx="94" cy="184" r="4"/></g>
+      </svg>
+    </div>
+  </div>
+</header>
+
+<style>
+section{padding:48px 0;border-bottom:1px solid var(--line)}
+section h2{font-size:clamp(26px,3.4vw,36px);font-weight:800;margin-bottom:10px}
+section > .wrap > p{max-width:44em;color:var(--muted);margin:0 0 22px}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px}
+.card{background:var(--card);border-radius:12px;padding:18px}
+.card h3{font-size:18px;margin-bottom:6px}
+.card p{margin:0;color:var(--muted);font-size:15px}
+.n{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--red);color:#fff;font-weight:800;font-size:14px;margin-bottom:10px}
+</style>
+<section>
+  <div class="wrap">
+    <h2>Five steps from parts to a running layout</h2>
+    <p>Do them in this order. The first needs nothing but this browser.</p>
+    <div class="steps">
+      <div class="card"><span class="n">1</span><h3>Design in the simulator</h3><p>Build your track from LEGO pieces, place modules and their sensors, servos and signals, and watch trains run. Export the layout to load on the Pi later.</p></div>
+      <div class="card"><span class="n">2</span><h3>Flash the boards</h3><p>Plug each Feather module and the XIAO bridge into this computer and press its button below. Chrome or Edge on a desktop.</p></div>
+      <div class="card"><span class="n">3</span><h3>Prepare the Pi</h3><p>Raspberry Pi OS Lite, serial port on, bridge wired to the header.</p></div>
+      <div class="card"><span class="n">4</span><h3>Install and configure</h3><p>One command installs everything. Paste in the config this page generates for your Wi-Fi.</p></div>
+      <div class="card"><span class="n">5</span><h3>Pair and run</h3><p>Switch modules on, type each module's address into the designer, send it its settings, mark where trains stand and release the signals.</p></div>
+    </div>
+  </div>
+</section>
+
+<style>
+.parts{width:100%;border-collapse:collapse;font-size:15px}
+.parts td,.parts th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.parts th{color:var(--muted);font-weight:600}
+.parts td:first-child{font-weight:600}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--muted)}.stack td:empty{display:none}}
+</style>
+<section id="parts">
+  <div class="wrap">
+    <h2>What you need</h2>
+    <p>One Pi and one bridge for the whole layout, then one module for each area of track.</p>
+    <table class="parts stack">
+      <thead><tr><th>Part</th><th>How many</th><th>Used for</th></tr></thead>
+      <tbody id="partsBody"></tbody>
+    </table>
+  </div>
+</section>
+
+<style>
+.flash{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.flash .card{display:flex;flex-direction:column;gap:10px}
+.flash esp-web-install-button button{min-height:44px}
+.note{font-size:14px;color:var(--muted)}
+.warn{background:light-dark(#fff4e0,#2b2212);color:light-dark(#7a4a00,#f2c879);border-radius:10px;padding:10px 14px;font-size:15px}
+</style>
+<section id="flash">
+  <div class="wrap">
+    <h2>Flash the module and bridge firmware from this page</h2>
+    <p>Connect a board by USB-C, press its button and choose the serial port. These images come from the latest build of the repository. After this, the Pi updates every board over the air.</p>
+    <div id="nosupport" class="warn" hidden>This browser can't talk to USB serial ports. Open this page in Chrome or Edge on a Windows, Mac, Linux or ChromeOS computer.</div>
+    <div class="flash">
+      <div class="card">
+        <h3>Module · Adafruit ESP32-S3 Feather</h3>
+        <p class="note">Hold <b>BOOT</b>, tap <b>RESET</b>, release <b>BOOT</b> if the port doesn't appear. Choose to erase when asked on a new board.</p>
+        <esp-web-install-button manifest="firmware/module.json"><button slot="activate" class="btn y">Install module firmware</button><span slot="unsupported"></span></esp-web-install-button>
+        <span class="note" id="vmod"></span>
+      </div>
+      <div class="card">
+        <h3>Bridge · Seeed XIAO ESP32S3</h3>
+        <p class="note">Flash it before wiring it to the Pi. On a blank board, hold <b>B</b> while plugging in.</p>
+        <esp-web-install-button manifest="firmware/bridge.json"><button slot="activate" class="btn y">Install bridge firmware</button><span slot="unsupported"></span></esp-web-install-button>
+        <span class="note" id="vbr"></span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px;align-items:start}
+@media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}}
+ol.do{margin:0;padding-left:22px}ol.do li{margin:0 0 12px}
+.wire{width:100%;height:auto;background:var(--card);border-radius:12px}
+.codebox{position:relative;background:var(--code);color:#e9ecef;border-radius:10px;padding:14px 16px;margin:10px 0}
+.codebox pre{margin:0}.codebox code{color:#e9ecef}
+.copy{position:absolute;top:8px;right:8px;min-height:32px;padding:0 10px;border-radius:7px;border:0;background:#2f343c;color:#fff;font-weight:600;cursor:pointer}
+</style>
+<section id="pi">
+  <div class="wrap">
+    <h2>Wire the bridge to the Pi with four jumper leads</h2>
+    <p>The bridge's TX goes to the Pi's RX and the other way round. The red 5 V lead powers the bridge from the Pi; leave it off if the bridge has its own USB supply.</p>
+    <div class="two">
+      <svg class="wire" viewBox="0 0 520 300" role="img" aria-label="Wiring: XIAO D6 to Pi pin 10, XIAO D7 to Pi pin 8, GND to Pi pin 6, 5V to Pi pin 2">
+        <g font-family="Figtree,sans-serif" font-size="13" fill="currentColor">
+          <rect x="30" y="60" width="150" height="190" rx="12" fill="#1f5f3a"/>
+          <text x="105" y="50" text-anchor="middle" font-weight="800">XIAO ESP32S3</text>
+          <rect x="330" y="40" width="160" height="230" rx="12" fill="#0f6e3a" opacity=".9"/>
+          <text x="410" y="30" text-anchor="middle" font-weight="800">Pi Zero 2 W header</text>
+        </g>
+        <g font-family="Figtree,sans-serif" font-size="13" font-weight="600" fill="#fff">
+          <text x="44" y="96">5V</text><text x="44" y="136">GND</text><text x="44" y="176">D6 · TX</text><text x="44" y="216">D7 · RX</text>
+          <text x="364" y="80">pin 2 · 5V</text><text x="364" y="130">pin 6 · GND</text><text x="364" y="180">pin 8 · TXD</text><text x="364" y="230">pin 10 · RXD</text>
+        </g>
+        <g fill="#f2cd37"><circle cx="170" cy="92" r="6"/><circle cx="170" cy="132" r="6"/><circle cx="170" cy="172" r="6"/><circle cx="170" cy="212" r="6"/><circle cx="348" cy="76" r="6"/><circle cx="348" cy="126" r="6"/><circle cx="348" cy="176" r="6"/><circle cx="348" cy="226" r="6"/></g>
+        <g fill="none" stroke-width="4" stroke-linecap="round">
+          <path d="M176 92 C270 92 290 76 342 76" stroke="#d01012"/>
+          <path d="M176 132 C270 132 290 126 342 126" stroke="#6b7078"/>
+          <path d="M176 172 C280 172 280 226 342 226" stroke="#0a5cff"/>
+          <path d="M176 212 C280 212 280 176 342 176" stroke="#ffb400"/>
+        </g>
+      </svg>
+      <ol class="do">
+        <li>Write <b>Raspberry Pi OS Lite (64-bit)</b> to a microSD card with <a href="https://www.raspberrypi.com/software/">Raspberry Pi Imager</a>. In its settings, set the hostname to <code>train-ctrl</code>, your Wi-Fi and SSH.</li>
+        <li>Turn on the serial port, turn off the serial console, and put the full UART on the header:
+          <div class="codebox"><button class="copy">Copy</button><pre><code>sudo raspi-config nonint do_serial_hw 0
+sudo raspi-config nonint do_serial_cons 1
+echo dtoverlay=disable-bt | sudo tee -a /boot/firmware/config.txt
+sudo reboot</code></pre></div></li>
+        <li>Wire the bridge as shown, then install train-ctrl:
+          <div class="codebox"><button class="copy">Copy</button><pre><code>sudo apt-get install -y git
+git clone https://github.com/russm1981/train-ctrl.git
+cd train-ctrl &amp;&amp; sudo sh pi/install.sh</code></pre></div></li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<style>
+.gen{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:28px;align-items:start}
+@media(max-width:820px){.gen{grid-template-columns:minmax(0,1fr)}}
+.field{display:flex;flex-direction:column;gap:4px;margin-bottom:14px;font-weight:600;font-size:15px}
+.field input{min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:9px;background:var(--bg);color:var(--ink);font-size:16px}
+.check{display:flex;gap:10px;align-items:center;margin-bottom:14px;font-weight:600}
+.check input{width:22px;height:22px}
+.small{font-weight:400;color:var(--muted);font-size:13.5px}
+</style>
+<section id="config">
+  <div class="wrap">
+    <h2>Generate the Pi's settings file</h2>
+    <p>Modules join your Wi-Fi for a few seconds when they update. The Pi needs the details to pass on to them. Everything you type stays in this page: nothing is sent anywhere.</p>
+    <div class="gen">
+      <form id="cfgForm" autocomplete="off">
+        <label class="field">Wi-Fi name (SSID)<input id="ssid" placeholder="e.g. Home-WiFi"></label>
+        <label class="field">Wi-Fi password<input id="wpass" type="password"></label>
+        <label class="check"><input id="auto" type="checkbox" checked> Install new releases automatically each night</label>
+        <label class="field">Pi address <span class="small">Leave blank unless modules can't reach the Pi by its current address</span><input id="addr" placeholder="e.g. 192.168.1.40"></label>
+        <label class="field">GitHub token <span class="small">Only if you make the repository private again</span><input id="token" type="password"></label>
+      </form>
+      <div>
+        <div class="codebox"><button class="copy" id="copyCfg">Copy</button><pre><code id="cfgOut"></code></pre></div>
+        <p class="note">Run this on the Pi, then open <a href="http://train-ctrl.local/">http://train-ctrl.local/</a> (or the address <code>install.sh</code> printed).</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+.run li{margin-bottom:10px}
+</style>
+<section id="run">
+  <div class="wrap">
+    <h2>Pair the modules and run the layout</h2>
+    <div class="two">
+      <ol class="do run">
+        <li>Switch a module on. It pairs with the bridge by itself and appears on the Pi as a 12-character address, for example <code>a1b2c3d4e5f6</code>.</li>
+        <li>On the Pi's <b>Modules</b> tab, load your layout (<b>File → Import</b>), pick the module and type that address into <b>Hardware</b>. Press <b>Save</b>; the Pi now calls it by its name.</li>
+        <li>Press <b>Send settings to module</b>. It reboots with the right number of sensors, sites and signal pixels.</li>
+        <li>Press <b>Identify</b> to flash the board's LED and check you have the right one.</li>
+        <li>On <b>Run</b>, choose <b>Live layout</b>. Every signal starts at red. Shift-click each section with a train in it, then <b>Release signals</b>.</li>
+      </ol>
+      <div class="card">
+        <h3>Updates look after themselves</h3>
+        <p>Each night the Pi checks this repository's releases. If there's a newer one, it installs it, restarts, and goes back to the previous version if anything fails. New module firmware comes in the same release; press <b>Update</b> beside a module on the <b>System</b> tab to install it over the air.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+footer{padding:28px 0;color:var(--muted);font-size:14px}
+</style>
+<footer><div class="wrap">train-ctrl is a personal project, not made or endorsed by the LEGO Group. LEGO® is a trademark of the LEGO Group. <a href="https://github.com/russm1981/train-ctrl">Source on GitHub</a>.</div></footer>
+
+<script type="module" src="https://unpkg.com/esp-web-tools@10.1.0/dist/web/install-button.js?module"></script>
+<script>
+{
+  const parts = [
+    ['Raspberry Pi Zero 2 W', '1', 'Runs the web app, MQTT broker and relay', 'https://www.raspberrypi.com/products/raspberry-pi-zero-2-w/'],
+    ['Seeed Studio XIAO ESP32S3', '1', 'Radio bridge between the modules and the Pi', 'https://www.seeedstudio.com/XIAO-ESP32S3-p-5627.html'],
+    ['Adafruit ESP32-S3 Feather', '1 per module', 'The module\u2019s processor, battery charger and fuel gauge', 'https://www.adafruit.com/product/5323'],
+    ['train-ctrl module board', '1 per module', 'Daughter board with sensor, servo and signal connectors and a 5 V boost (design not yet in this repository)', ''],
+    ['Elechouse PN5180 NFC module', 'up to 1 per module', 'Reads the NFC tag in each loco to identify the train', 'https://www.elechouse.com/product/pn5180-nfc-module/'],
+    ['TCRT5000 reflective sensors', 'up to 4 per module', 'Train detection, direction and speed (two make a pair)', ''],
+    ['Micro servos (SG90 or similar)', 'up to 2 per module', 'Throw the points', ''],
+    ['Signal heads (SK6812MINI-C)', 'as needed', '2- or 3-light signals, printed shell and small PCB', ''],
+    ['3.7 V Li-ion cell', '1 per module', 'Power, charged over the Feather\u2019s USB-C', ''],
+    ['NTAG213 stickers', '1 per train', 'One under each loco or in its battery box', ''],
+  ];
+  const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  document.getElementById('partsBody').innerHTML = parts.map(([n, q, u, url]) =>
+    `<tr><td>${url ? `<a href="${url}">${esc(n)}</a>` : esc(n)}</td><td>${esc(q)}</td><td>${esc(u)}</td></tr>`).join('');
+
+  if (!('serial' in navigator)) document.getElementById('nosupport').hidden = false;
+  for (const [id, f] of [['vmod', 'module'], ['vbr', 'bridge']]) {
+    fetch(`firmware/${f}.json`).then((r) => r.json()).then((m) => { document.getElementById(id).textContent = `Version ${m.version}`; }).catch(() => {});
+  }
+
+  const $ = (i) => document.getElementById(i);
+  const q = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  function render() {
+    const yaml = [
+      'repo: russm1981/train-ctrl',
+      `github_token: ${q($('token').value)}`,
+      `auto_update: ${$('auto').checked}`,
+      'wifi:',
+      `  ssid: ${q($('ssid').value)}`,
+      `  password: ${q($('wpass').value)}`,
+      `pi_address: ${q($('addr').value)}`,
+      'web_port: 80',
+    ].join('\n');
+    $('cfgOut').textContent = `sudo tee /etc/train-ctrl/config.yaml > /dev/null <<'EOF'\n${yaml}\nEOF\nsudo chgrp train /etc/train-ctrl/config.yaml\nsudo chmod 640 /etc/train-ctrl/config.yaml\nsudo systemctl restart train-relay`;
+  }
+  $('cfgForm').addEventListener('input', render);
+  $('cfgForm').addEventListener('submit', (e) => e.preventDefault());
+  render();
+
+  document.querySelectorAll('.copy').forEach((b) => b.addEventListener('click', async () => {
+    const text = b.parentElement.querySelector('code').textContent;
+    try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch { b.textContent = 'Select and copy'; }
+    setTimeout(() => { b.textContent = 'Copy'; }, 1800);
+  }));
+}
+</script>
+</body>
+</html>
