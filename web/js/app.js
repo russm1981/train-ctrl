@@ -1,5 +1,5 @@
 // train-ctrl web app: track designer, module placement, run/simulate, system.
-import { PIECES, PALETTE, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff } from './pieces.js';
+import { PIECES, PALETTE, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff, pieceLabel, stateName } from './pieces.js';
 import { Track, emptyLayout, platformGroups, PLATFORM_OK } from './layout.js';
 import { migrate } from './migrate.js';
 import { View, el, drawPiece, pieceIcon, ptsAttr } from './view.js';
@@ -172,9 +172,9 @@ function crossingClosed(pieceId) {
   return !!S.live?.ctl.xings.get(uid)?.closed;
 }
 
-function servoOwner(pieceId) {
+function servoOwner(pieceId, spot = 0) {
   for (const m of S.layout.modules) {
-    const i = (m.servos || []).findIndex((s) => s.piece === pieceId);
+    const i = (m.servos || []).findIndex((s) => s.piece === pieceId && (s.spot || 0) === spot);
     if (i >= 0) return { m, i };
   }
   return null;
@@ -211,31 +211,28 @@ function renderScenery() {
     }
   }
 
-  // level crossings: road plates across LX pieces, barriers and lights
+  // level crossings: a short stretch of road across the LX piece, with a half-barrier each side.
+  // Barriers are drawn down across the road, except on the Run tab while the crossing is open.
   for (const pc of S.layout.pieces) {
     if (pc.t !== 'LX') continue;
-    const q = pathPose(pc, 0, 8), down = crossingClosed(pc.id);
+    const q = pathPose(pc, 0, 8), down = S.tab !== 'run' || crossingClosed(pc.id);
     const g = el('g', { transform: `translate(${q.x} ${q.y}) rotate(${q.h})` }, X);
-    el('rect', { x: -7, y: -22, width: 14, height: 44, fill: '#5b5e63', opacity: 0.92 }, g);
-    for (const x of [-7, 7]) el('line', { x1: x, y1: -22, x2: x, y2: 22, stroke: '#fff', 'stroke-width': 0.5 }, g);
-    for (const y of [-18, -10, 10, 18]) el('line', { x1: -6, y1: y, x2: 6, y2: y, stroke: '#fff', 'stroke-width': 0.4, 'stroke-dasharray': '1.2 1' }, g);
-    for (const [bx, by, dir] of [[-9, -12, 1], [9, 12, -1]]) {
-      el('circle', { cx: bx, cy: by, r: 1.1, fill: '#2b2d31' }, g);
-      const lit = down && Math.floor(performance.now() / 400) % 2 === (dir > 0 ? 0 : 1);
-      el('circle', { cx: bx - dir * 2.2, cy: by, r: 0.9, fill: lit ? '#ff2a2a' : '#5a1a1a' }, g);
-      const x2 = down ? bx + dir * 11 : bx, y2 = down ? by : by - dir * 11;
-      el('line', { x1: bx, y1: by, x2, y2, stroke: '#fff', 'stroke-width': 1.1, 'stroke-linecap': 'round' }, g);
-      el('line', { x1: bx, y1: by, x2, y2, stroke: '#d01012', 'stroke-width': 1.1, 'stroke-dasharray': '1.6 1.6', 'stroke-linecap': 'round' }, g);
+    el('rect', { x: -7, y: -13, width: 14, height: 26, rx: 1, fill: '#5b5e63', opacity: 0.92 }, g);
+    for (const [px, py, dir] of [[-7.8, -9, 1], [7.8, 9, -1]]) {
+      const x2 = down ? px + dir * 15.6 : px, y2 = down ? py : py - dir * 8;
+      el('line', { x1: px, y1: py, x2, y2, stroke: '#fff', 'stroke-width': 1.2, 'stroke-linecap': 'round' }, g);
+      el('line', { x1: px, y1: py, x2, y2, stroke: '#d01012', 'stroke-width': 1.2, 'stroke-dasharray': '1.8 1.8', 'stroke-linecap': 'round' }, g);
+      const lit = S.tab === 'run' && down && Math.floor(performance.now() / 400) % 2 === (dir > 0 ? 0 : 1);
+      el('circle', { cx: px, cy: py, r: 1.3, fill: lit ? '#ff2a2a' : '#2b2d31', stroke: '#fff', 'stroke-width': 0.3 }, g);
     }
-    if (pc.name) { const t = el('text', { x: q.x, y: q.y - 25, class: 'label small', 'text-anchor': 'middle' }, X); t.textContent = pc.name; }
+    if (pc.name) { const t = el('text', { x: q.x, y: q.y - 16, class: 'label small', 'text-anchor': 'middle' }, X); t.textContent = pc.name; }
   }
 
-  // servo spots: empty circle where a servo can go, filled once a module's servo is there
+  // servo spots (Modules tab only): one circle per servo the piece needs, filled once a module's servo is there
+  if (S.tab !== 'modules') return;
   const placingServo = S.drag?.kind === 'servo' || S.mode?.kind === 'servo';
-  for (const pc of S.layout.pieces) {
-    const sp = S.track.servoSpotOf(pc);
-    if (!sp) continue;
-    const own = servoOwner(pc.id);
+  for (const pc of S.layout.pieces) for (const sp of S.track.servoSpotsOf(pc)) {
+    const own = servoOwner(pc.id, sp.i);
     if (own) {
       el('circle', { cx: sp.x, cy: sp.y, r: 2.6, fill: modColour(own.m), stroke: '#fff', 'stroke-width': 0.5 }, X);
       const t = el('text', { x: sp.x, y: sp.y + 1.1, 'text-anchor': 'middle', 'font-size': 3, fill: '#fff', 'font-weight': 700 }, X);
@@ -343,7 +340,7 @@ function renderAccessories() {
     // servo spots taken by this module are drawn with the scenery; register them for clicks
     (m.servos || []).forEach((sv) => {
       const pc = S.track.piece(sv.piece);
-      const sp = pc && S.track.servoSpotOf(pc);
+      const sp = pc && S.track.servoSpotOf(pc, sv.spot || 0);
       if (sp) S.hits.push({ x: sp.x, y: sp.y, r: 3.2, kind: 'servo', m, ref: sv });
     });
     // module box
@@ -452,7 +449,8 @@ function updateHint() {
   else if (m?.kind === 'xingLights') h = 'Click the level crossing whose lights are on this chain. Esc to cancel.';
   else if (S.tab === 'track') h = S.layout.pieces.length ? 'Pick a piece to attach it at the yellow connector. Drag a piece to move its group. F flip · T turn around · R rotate group · Del delete' : 'Pick a piece to start, or choose an example from File.';
   else if (S.tab === 'modules') h = S.modSel ? 'Drag parts from the list onto the plan. Click a part on the plan to change or remove it.' : 'Add a module, or click one to select it.';
-  else if (S.tab === 'run') h = 'Click points to switch them. Shift-click a section to mark it occupied or free.';
+  else if (S.tab === 'run') h = opMode() === 'manual' ? 'Click points to switch them, a signal to change it, or a level crossing to open or close it. Shift-click a section to mark it occupied or free.' : 'Click points to switch them. Shift-click a section to mark it occupied or free.';
+  else if (S.tab === 'setup') h = 'Choose how much the system runs for you.';
   $('#hint').textContent = h;
   $('#svg').classList.toggle('placing', !!m);
 }
@@ -462,7 +460,7 @@ function updateHint() {
 function renderSide() {
   const side = $('#side');
   side.replaceChildren();
-  ({ track: sideTrack, modules: sideModules, trains: sideTrains, run: sideRun, system: sideSystem })[S.tab](side);
+  ({ track: sideTrack, modules: sideModules, trains: sideTrains, setup: sideSetup, run: sideRun, system: sideSystem })[S.tab](side);
 }
 
 function html(parent, str) { const d = document.createElement('div'); d.innerHTML = str; parent.append(...d.childNodes); return parent; }
@@ -486,7 +484,7 @@ function sideTrack(side) {
       } else {
         const def = PIECES[t];
         b.append(pieceIcon(t, left));
-        const label = def.isSwitch ? `Switch ${left ? 'left' : 'right'}` : def.group === 'Curves' ? `R${def.r} ${left ? 'left' : 'right'}` : def.label || def.name;
+        const label = pieceLabel({ t, m: !!left });
         html(b, `<span>${esc(label)}</span>`);
         b.title = `${def.name}${def.part ? ` — ${def.part}` : ''}`;
         b.onclick = () => addPiece(t, !!left);
@@ -494,13 +492,12 @@ function sideTrack(side) {
       pal.append(b);
     }
   }
-  html(side, '<p class="muted">No third-party switches yet: tell me which ones you use and I\'ll add their geometry.</p>');
 
   const pc = S.sel.piece != null ? S.track.piece(S.sel.piece) : null;
   html(side, '<h2>Selected</h2>');
   if (pc) {
     const def = PIECES[pc.t];
-    html(side, `<div class="kv"><b>Piece</b><span>${esc(def.label || def.name)}${def.isSwitch || def.group === 'Curves' ? (pc.m ? ' (left)' : ' (right)') : ''}</span><b>Part</b><span>${esc(def.part || '')}</span></div>`);
+    html(side, `<div class="kv"><b>Piece</b><span>${esc(pieceLabel(pc))}</span><b>Part</b><span>${esc(def.part || '')}</span>${def.servos ? `<b>Servos</b><span>${def.servos.length} (${def.servos.map((x) => esc(x.label)).join(', ')})</span>` : ''}</div>`);
     if (pc.t === 'LX') {
       const w = html(document.createElement('label'), 'Road name'); w.className = 'field';
       const i = Object.assign(document.createElement('input'), { value: pc.name || '' });
@@ -513,7 +510,7 @@ function sideTrack(side) {
     btn('Turn around (T)', () => turnSelected());
     btn('Rotate group (R)', () => rotateGroup());
     btn('Delete', () => deleteSelected(), 'btn small red');
-    if (def.isSwitch) btn(pc.st ? 'Starts diverging' : 'Starts straight', () => { snapshot(); pc.st = pc.st ? 0 : 1; changed(); renderAll(); });
+    if (def.isSwitch) btn(`Starts ${stateName(def, pc.st || 0)}`, () => { snapshot(); pc.st = ((pc.st || 0) + 1) % def.nStates; changed(); renderAll(); });
     side.append(row);
   } else html(side, '<div class="muted">Click a piece to select it. Click a platform to name or delete it.</div>');
 
@@ -630,9 +627,8 @@ function moduleCard(card, m, u) {
 // ---- placing parts ----------------------------------------------------------------
 function freeServoSpot(p, maxD = 10) {
   let best = null;
-  for (const pc of S.layout.pieces) {
-    const sp = S.track.servoSpotOf(pc);
-    if (!sp || servoOwner(pc.id)) continue;
+  for (const pc of S.layout.pieces) for (const sp of S.track.servoSpotsOf(pc)) {
+    if (servoOwner(pc.id, sp.i)) continue;
     const d = Math.hypot(sp.x - p.x, sp.y - p.y);
     if (d < maxD && (!best || d < best.d)) best = { pc, sp, d };
   }
@@ -684,8 +680,8 @@ function placeDrop(spec, p) {
     }
     S.layout.platformSegs.push({ piece: tgt.piece, side: tgt.side, station });
   } else if (spec.kind === 'servo') {
-    m.servos.push({ piece: tgt.pc.id, invert: false });
-    if (tgt.pc.t === 'LX') {
+    m.servos.push({ piece: tgt.pc.id, spot: tgt.sp.i, invert: false });
+    if (tgt.pc.t === 'LX' && !S.layout.modules.some((x) => x.strings.flat().some((it) => it.xing === tgt.pc.id))) {
       // the crossing's lights go on whichever string has room
       const c = [0, 1].sort((a, b) => stringHeads(m.strings[a]) - stringHeads(m.strings[b])).find((k) => stringHeads(m.strings[k]) < LIMITS.perString);
       if (c !== undefined) m.strings[c].push({ uid: uid('i'), xing: tgt.pc.id });
@@ -786,9 +782,14 @@ function renderPop() {
   } else if (P.kind === 'servo') {
     const { m, ref: sv } = P;
     const pc = S.track.piece(sv.piece);
-    title(`Servo · ${esc(modId(m))} → ${pc?.t === 'LX' ? 'level crossing' : `points #${sv.piece}`}`);
+    const spot = pc && S.track.servoSpotOf(pc, sv.spot || 0);
+    title(`Servo · ${esc(modId(m))} → ${pc ? esc(pieceLabel(pc)) : 'piece'} #${sv.piece}${spot?.label ? ` · ${esc(spot.label)}` : ''}`);
     row(btn(sv.invert ? 'Direction: reversed' : 'Direction: normal', () => edit(() => { sv.invert = !sv.invert; })),
-      btn('Remove', () => { snapshot(); m.servos = m.servos.filter((x) => x !== sv); if (pc?.t === 'LX') m.strings = m.strings.map((ch) => ch.filter((it) => it.xing !== pc.id)); changed(); closePop(); renderAll(); }, 'btn small red'));
+      btn('Remove', () => {
+        snapshot(); m.servos = m.servos.filter((x) => x !== sv);
+        if (pc?.t === 'LX' && !m.servos.some((x) => x.piece === pc.id)) m.strings = m.strings.map((ch) => ch.filter((it) => it.xing !== pc.id));
+        changed(); closePop(); renderAll();
+      }, 'btn small red'));
   } else if (P.kind === 'platform') {
     const g = platformGroups(S.track, S.layout.platformSegs).find((x) => x.uid === P.group);
     if (!g) return closePop();
@@ -893,6 +894,30 @@ function renderPreview() {
   }
 }
 
+const OP_MODES = [
+  ['auto', 'Automatic', 'The system runs the railway: it starts and stops trains, calls at stations, sets points for waiting trains, and works signals and level crossings. You can still take any train over by hand on the Run tab.'],
+  ['semi', 'Semi-automatic', 'You drive the trains and set the points. The system still turns signals red while a block is occupied, holds trains at red signals, and lowers the level-crossing barriers when a train comes.'],
+  ['manual', 'Manual', 'You control everything: train speeds, points, each signal and each level crossing, from the Run tab. Nothing stops a train for you.'],
+];
+const opMode = () => S.layout.settings?.opMode || 'auto';
+
+function sideSetup(side) {
+  html(side, '<h2>How the layout runs</h2>');
+  for (const [k, label, text] of OP_MODES) {
+    const card = html(document.createElement('label'), `<input type="radio" name="opMode" value="${k}"${opMode() === k ? ' checked' : ''}><div><b>${label}</b><div class="muted">${text}</div></div>`);
+    card.className = `card opmode${opMode() === k ? ' on' : ''}`;
+    card.querySelector('input').onchange = () => {
+      snapshot();
+      S.layout.settings = { ...(S.layout.settings || {}), opMode: k };
+      activeCtl()?.setOpMode(k);
+      changed(); renderAll();
+      toast(`${label} mode`);
+    };
+    side.append(card);
+  }
+  html(side, '<p class="muted">The mode is saved with the layout and applies to the simulation and the real railway alike. You can change it at any time, even while trains are running: when you leave Automatic, every train is set to manual with its throttle at zero.</p>');
+}
+
 function sideRun(side) {
   const pi = !!S.pi;
   html(side, '<h2>Mode</h2>');
@@ -935,7 +960,11 @@ function sideRun(side) {
     }
   }
   const ctl = activeCtl();
-  if (ctl) {
+  const om = OP_MODES.find(([k]) => k === opMode());
+  const ob = html(document.createElement('div'), `<b>${om[1]}</b> mode. <a href="#" data-goto="setup">Change on the Setup tab</a>`); ob.className = 'okbox';
+  ob.querySelector('a').onclick = (e) => { e.preventDefault(); document.querySelector('#tabs [data-tab="setup"]')?.click(); };
+  side.append(ob);
+  if (ctl && opMode() === 'auto') {
     const lab = html(document.createElement('label'), ''); lab.className = 'row';
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = ctl.autoRoute;
     cb.onchange = () => { ctl.autoRoute = cb.checked; };
@@ -955,7 +984,7 @@ function sideRun(side) {
     card.className = 'card train-card';
     if (st) {
       const r = document.createElement('div'); r.className = 'row';
-      for (const [mode, label] of [['auto', 'Auto'], ['manual', 'Manual']]) {
+      for (const [mode, label] of opMode() === 'auto' ? [['auto', 'Auto'], ['manual', 'Manual']] : []) {
         const b = document.createElement('button'); b.className = `btn small${st.mode === mode ? ' primary' : ''}`; b.textContent = label;
         b.onclick = () => { ctl.setMode(tc.uid, mode); renderSide(); };
         r.append(b);
@@ -982,14 +1011,33 @@ function sideRun(side) {
     side.append(card);
   }
   if (!S.layout.trains.length) html(side, '<p class="muted">Add trains on the Trains tab.</p>');
+  if (ctl && opMode() === 'manual') {
+    if (ctl.xings.size) html(side, '<h2>Level crossings</h2>');
+    for (const [uid, x] of ctl.xings) {
+      const it = html(document.createElement('div'), `<span class="grow">${esc(x.cfg.name || `Crossing ${uid.slice(2)}`)}</span>`); it.className = 'item';
+      const b = document.createElement('button'); b.className = `btn small${x.closed ? ' red' : ''}`; b.textContent = x.closed ? 'Barriers down · open' : 'Open · lower barriers';
+      b.onclick = () => { ctl.setCrossing(uid, !x.closed); renderSide(); };
+      it.append(b); side.append(it);
+    }
+    if (ctl.heads.length) html(side, '<h2>Signals</h2><p class="muted">Click a signal to change it, here or on the plan.</p>');
+    for (const h of ctl.heads) {
+      const it = html(document.createElement('div'), `<span class="grow">${esc(h.mod)} · string ${h.chain + 1}</span>`); it.className = 'item';
+      for (const a of h.head.lights === 2 ? ['R', 'G'] : ['R', 'A', 'G']) {
+        const b = document.createElement('button'); b.className = `btn small aspect a${a}${h.aspect === a ? ' on' : ''}`; b.textContent = { R: 'Red', A: 'Yellow', G: 'Green' }[a];
+        b.onclick = () => { ctl.setAspect(h.key, a); renderSide(); };
+        it.append(b);
+      }
+      side.append(it);
+    }
+  }
   if (ctl) {
     html(side, '<h2>Points</h2>');
     for (const [id, sw] of ctl.switches) {
-      const link = ctl.servoLinks.get(id);
-      const it = html(document.createElement('div'), `<span class="grow">#${id} ${link ? `· ${esc(link.mod)} servo ${link.i + 1}` : '<span class="muted">· manual</span>'}</span>`);
+      const links = ctl.servoLinks.get(id) || [], def = PIECES[S.track.piece(id).t];
+      const it = html(document.createElement('div'), `<span class="grow">${esc(pieceLabel(S.track.piece(id)))} #${id} ${links.length ? `· ${links.map((l) => `${esc(l.mod)} servo ${l.i + 1}`).join(', ')}` : '<span class="muted">· manual</span>'}</span>`);
       it.className = 'item';
-      const b = document.createElement('button'); b.className = 'btn small'; b.textContent = sw.moving ? 'moving…' : sw.pos ? 'Diverging' : 'Straight';
-      b.onclick = () => { ctl.setSwitch(id, 1 - sw.pos, 'manual'); };
+      const b = document.createElement('button'); b.className = 'btn small'; b.textContent = sw.moving ? 'moving…' : stateName(def, sw.pos);
+      b.onclick = () => { ctl.setSwitch(id, (sw.pos + 1) % def.nStates, 'manual'); };
       it.append(b); side.append(it);
     }
   }
@@ -1263,6 +1311,10 @@ function rotateGroup() {
 function deleteSelected() {
   const id = S.sel.piece;
   if (id == null) return;
+  // the piece this one was built from (its attach end), else any neighbour: select it afterwards
+  const gone = S.track.piece(id), gd = PIECES[gone.t];
+  const order = [gone.att?.k ?? 0, ...gd.conns.map((_, k) => k)];
+  const prev = order.map((k) => S.track.linked(id, k)).find(Boolean) || null;
   snapshot();
   S.track.remove(id);
   for (const m of S.layout.modules) {
@@ -1275,8 +1327,12 @@ function deleteSelected() {
   }
   for (const t of S.layout.trains) if (t.at?.id === id) t.at = null;
   S.layout.platformSegs = S.layout.platformSegs.filter((s) => s.piece !== id);
-  const open = S.track.openConns();
-  S.sel = { piece: null, conn: open[0] ? `${open[0].id}:${open[0].k}` : null };
+  if (prev && S.track.piece(prev.id)) {
+    S.sel = { piece: prev.id, conn: `${prev.id}:${prev.k}` };   // its now-open end, ready for the next piece
+  } else {
+    const open = S.track.openConns();
+    S.sel = { piece: null, conn: open[0] ? `${open[0].id}:${open[0].k}` : null };
+  }
   changed(); renderAll();
 }
 
@@ -1406,6 +1462,22 @@ function onClick(p, e) {
     openPop({ kind: hit.kind, m: hit.m, item: hit.ref, ref: hit.ref, screen: S.lastPointer });
   } else if (S.tab === 'run') {
     const ctl = activeCtl();
+    if (ctl && opMode() === 'manual' && !e.shiftKey) {
+      // manual mode: a click on a signal changes it, a click on a level crossing opens or closes it
+      let best = null;
+      for (const h of ctl.heads) {
+        if (!S.track.piece(h.head.at.id)) continue;
+        const q = S.track.pose(h.head.at), d = Math.hypot(q.x - p.x, q.y - p.y);
+        if (d < 5 && (!best || d < best.d)) best = { h, d };
+      }
+      if (best) {
+        const seq = best.h.head.lights === 2 ? ['R', 'G'] : ['R', 'A', 'G'];
+        ctl.setAspect(best.h.key, seq[(seq.indexOf(best.h.aspect) + 1) % seq.length]);
+        renderSide(); return;
+      }
+      const lx = S.track.nearest(p.x, p.y, 8, (pc) => pc.t === 'LX');
+      if (lx && ctl.xings.has(`lx${lx.id}`)) { const x = ctl.xings.get(`lx${lx.id}`); ctl.setCrossing(`lx${lx.id}`, !x.closed); renderSide(); return; }
+    }
     const near = S.track.nearest(p.x, p.y, 6);
     if (!near || !ctl) return;
     if (e.shiftKey) {
@@ -1414,9 +1486,10 @@ function onClick(p, e) {
       ctl.update();
       return;
     }
-    if (PIECES[S.track.piece(near.id).t].isSwitch) {
+    const nd = PIECES[S.track.piece(near.id).t];
+    if (nd.isSwitch) {
       const sw = ctl.switches.get(near.id);
-      ctl.setSwitch(near.id, 1 - sw.pos, 'manual');
+      ctl.setSwitch(near.id, (sw.pos + 1) % nd.nStates, 'manual');
     }
   }
 }

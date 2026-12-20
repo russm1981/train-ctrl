@@ -52,8 +52,10 @@ export function migrate(layout, track) {
     }
     m.strings ||= [[], []];
     m.detectors ||= [];
-    m.servos = (m.servos || []).map((s) => (s.crossing ? { piece: lxOf.get(s.crossing), invert: !!s.invert } : { piece: s.piece, invert: !!s.invert })).filter((s) => s.piece != null);
+    m.servos = (m.servos || []).map((s) => (s.crossing ? { piece: lxOf.get(s.crossing), spot: 0, invert: !!s.invert } : { piece: s.piece, spot: s.spot || 0, invert: !!s.invert })).filter((s) => s.piece != null);
   }
+  // one servo per spot: an older layout's single crossing servo becomes barrier A
+  layout.settings = { opMode: 'auto', ...(layout.settings || {}) };
   layout.trains.forEach(upgradeTrain);
   for (const pc of layout.pieces) if (!PIECES[pc.t]) throw new Error(`unknown piece type ${pc.t}`);
   layout.version = 3;

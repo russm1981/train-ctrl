@@ -1,6 +1,6 @@
 // Simulation: virtual trains on the designed track, and virtual modules that behave like the
 // real firmware + bridge + Pi relay (same MQTT topics and payloads).
-import { PIECES } from './pieces.js';
+import { PIECES, servoPosFor } from './pieces.js';
 import { moduleHw, modId } from './hw.js';
 import { parse } from './bus.js';
 
@@ -22,6 +22,7 @@ export class SimWorld {
     this.switches = new Map();
     for (const pc of layout.pieces) if (PIECES[pc.t].isSwitch) this.switches.set(pc.id, pc.st || 0);
     this.states = (id) => this.switches.get(id) || 0;
+    this.spotPos = new Map();   // "pieceId:spot" -> 0/1, where each servo actually is
     this.crossings = new Map(layout.pieces.filter((pc) => pc.t === 'LX').map((pc) => [`lx${pc.id}`, 0]));   // 0 open, 1 barriers down
     this.trains = [];
     this.modules = [];
@@ -30,6 +31,22 @@ export class SimWorld {
     this.spareHubs = ['sim-hub-a1', 'sim-hub-b2', 'sim-hub-c3'];
   }
   on(fn) { this.listeners.push(fn); }
+  // A servo has reached a new position: move the barrier, or work out where the points now lie.
+  servoMoved(pc, spot, pos) {
+    this.spotPos.set(`${pc.id}:${spot}`, pos);
+    if (pc.t === 'LX') {
+      const all = (PIECES.LX.servos || []).map((_, i) => this.spotPos.get(`${pc.id}:${i}`));
+      this.crossings.set(`lx${pc.id}`, all.some((v) => v === 1) ? 1 : 0);
+      return;
+    }
+    const d = PIECES[pc.t];
+    if (!d.isSwitch) return;
+    const linked = new Set(this.modules.flatMap((m) => (m.mod.servos || []).filter((s) => s.piece === pc.id).map((s) => s.spot || 0)));
+    for (let st = 0; st < d.nStates; st++) {
+      if ([...linked].every((i) => (this.spotPos.get(`${pc.id}:${i}`) ?? servoPosFor(d, i, this.states(pc.id))) === servoPosFor(d, i, st))) { this.switches.set(pc.id, st); return; }
+    }
+  }
+
   emit(ev) { for (const fn of this.listeners) fn(ev); }
 
   // Simulated Powered Up hubs on the same topics as the Pi's hub service.
@@ -235,8 +252,9 @@ export class SimTrain {
         this.v = 0;
         break;
       }
-      if (this.track.def(l.id).isSwitch && l.k !== 0 && this.world.states(l.id) !== nx.p) {
-        this.world.switches.set(l.id, nx.p);                 // trailed through: points pushed over
+      const ld = this.track.def(l.id);
+      if (ld.isSwitch && !ld.facing[l.k] && this.world.states(l.id) !== ld.pathState[nx.p]) {
+        this.world.switches.set(l.id, ld.pathState[nx.p]);   // trailed through: points pushed over
         this.world.emit({ type: 'trailed', piece: l.id, train: this.cfg.name });
       }
       this.head = { id: nx.id, p: nx.p, s: nx.s, dir: nx.dir };
@@ -405,8 +423,7 @@ export class SimModule {
         this.servoPos[b.i] = b.pos;
         const link = this.mod.servos[b.i];
         const pc = link && this.world.track.piece(link.piece);
-        if (pc?.t === 'LX') this.world.crossings.set(`lx${pc.id}`, b.pos ^ (link.invert ? 1 : 0));
-        else if (pc) this.world.switches.set(pc.id, b.pos ^ (link.invert ? 1 : 0));
+        if (pc) this.world.servoMoved(pc, link.spot || 0, b.pos ^ (link.invert ? 1 : 0));
       }
       if (t - b.start >= travel + 0.3) {
         this.pub('servo', { i: b.i, pos: b.pos, done: 1 });

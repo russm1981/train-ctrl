@@ -60,21 +60,21 @@ export function passingLoop() {
       detectors: [det('d1', p0, 8), det('d2', top[1], 8), det('d3', siding[1], 8)],
       nfc: 'd1',
       strings: [[sig('s1', left[7], 12, 'd1')], []],
-      servos: [{ piece: swA.id, invert: false }],
+      servos: [{ piece: swA.id, spot: 0, invert: false }],
     },
     {
       uid: 'm2', name: 'east-junction', mac: '', x: 176, y: -26,
       detectors: [det('d4', top[8], 4), det('d5', top[8], 12), det('d6', siding[6], 8)],
       nfc: null,
       strings: [[sig('s2', top[7], 14, 'd4'), sig('s3', siding[5], 14, 'd6')], []],
-      servos: [{ piece: swB.id, invert: false }],
+      servos: [{ piece: swB.id, spot: 0, invert: false }],
     },
     {
       uid: 'm3', name: 'far-side', mac: '', x: 122, y: 68,
       detectors: [det('d7', bottom[6], 4), det('d8', bottom[6], 12)],
       nfc: 'd7',
       strings: [[sig('s4', bottom[5], 14, 'd7')], [{ uid: 'i1', xing: lx.id }]],
-      servos: [{ piece: lx.id, invert: false }],
+      servos: [{ piece: lx.id, spot: 0, invert: false }, { piece: lx.id, spot: 1, invert: false }],
     },
   ];
   layout.platformSegs = [

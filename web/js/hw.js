@@ -6,9 +6,11 @@
 //   strings: [[item...], [item...]]            two daisy-chained signal strings
 //     item = { uid, at, dir, lights: 3|2, both, det }   a signal (det: its detector's uid)
 //          | { uid, xing: pieceId }                     a level crossing's lights (2 pixels)
-//   servos: [{ piece, invert }] }              up to 2: a switch or a level crossing
+//   servos: [{ piece, spot, invert }] }        up to 2: one servo spot each on a switch or a level crossing
 //
 // Two detectors of one module within 12 studs of each other become a pair (direction + speed).
+
+import { pieceLabel } from './pieces.js';
 
 export const LIMITS = { detectors: 3, nfc: 1, strings: 2, perString: 5, servos: 2 };
 export const STUD_CM = 0.8;
@@ -115,7 +117,8 @@ export function cableRuns(track, mod) {
   for (const d of mod.detectors || []) if (track.piece(d.at.id)) add('ir', track.pose(d.at), 'detector');
   for (const sv of mod.servos || []) {
     const pc = track.piece(sv.piece);
-    if (pc) add('servo', track.servoSpotOf(pc), 'servo');
+    const sp = pc && track.servoSpotOf(pc, sv.spot || 0);
+    if (sp) add('servo', sp, sp.label ? `servo · ${sp.label.toLowerCase()}` : 'servo');
   }
   (mod.strings || []).forEach((chain, c) => {
     let prev = from;
@@ -154,9 +157,12 @@ export function checks(track, layout) {
     }));
   }
   for (const pc of layout.pieces) {
-    if (pc.t !== 'LX') continue;
-    const servo = layout.modules.some((m) => (m.servos || []).some((s) => s.piece === pc.id));
-    if (!servo) out.push({ level: 'info', msg: `Level crossing ${pc.name || `#${pc.id}`} has no barrier servo yet: drag a module's servo into its circle.` });
+    const spots = track.servoSpotsOf(pc);
+    if (!spots.length) continue;
+    const taken = new Set(layout.modules.flatMap((m) => (m.servos || []).filter((s) => s.piece === pc.id).map((s) => s.spot || 0)));
+    const name = pieceLabel(pc), ref = pc.name || `#${pc.id}`;
+    if (pc.t === 'LX' && taken.size < spots.length) out.push({ level: 'info', msg: `Level crossing ${ref} has ${taken.size} of its ${spots.length} barrier servos: drag a module's servo into each barrier's circle.` });
+    else if (pc.t !== 'LX' && taken.size && taken.size < spots.length) out.push({ level: 'warn', msg: `${name} ${ref} has ${taken.size} of its ${spots.length} servos, so the controller can't set all of it: add a servo to each circle, or remove them all and set it by hand.` });
   }
   return out;
 }

@@ -1,7 +1,7 @@
 // Layout controller: works out where trains are from sensor messages, sets signal aspects,
 // drives points, and routes waiting trains. It only uses MQTT messages, so the same code
 // runs against the simulation and against real modules.
-import { PIECES } from './pieces.js';
+import { PIECES, servoPosFor, stateName } from './pieces.js';
 import { buildSections, platformGroups } from './layout.js';
 import { moduleHw, modId } from './hw.js';
 import { parse } from './bus.js';
@@ -24,7 +24,12 @@ export class Controller {
     this.track = track;
     this.layout = layout;
     this.now = opts.clock || (() => performance.now() / 1000);
-    this.autoRoute = true;
+    // How much the system runs (Setup tab):
+    //   auto   it drives the trains, sets points, works signals and crossings
+    //   semi   people drive; trains are still held at red, blocks go red, crossings work themselves
+    //   manual people drive and set everything: signals, points and crossings
+    this.opMode = layout.settings?.opMode || 'auto';
+    this.autoRoute = this.opMode === 'auto';
     this.hold = !!opts.hold;    // all signals red until the operator has marked where trains are
     this.sim = !!opts.sim;
     this.hubs = new Map();      // hub address -> last state
@@ -68,7 +73,7 @@ export class Controller {
     this.sites = [];
     this.sensorMap = new Map();
     this.heads = [];
-    this.servoLinks = new Map();   // pieceId -> {mod, i, invert}
+    this.servoLinks = new Map();   // pieceId -> [{mod, i, invert, spot}], one per servo on the piece
     this.xingServos = new Map();   // crossing uid -> [{mod, i, invert}]
     this.xlights = [];             // {mod, chain, offset, xing}
     for (const m of this.layout.modules) {
@@ -81,11 +86,11 @@ export class Controller {
       });
       hw.heads.forEach((h) => this.heads.push({ key: `${id}:${h.chain}:${h.offset}`, mod: id, chain: h.chain, offset: h.offset, head: h.head, aspect: 'R' }));
       (m.servos || []).forEach((sv, i) => {
-        const link = { mod: id, i, invert: !!sv.invert };
+        const link = { mod: id, i, invert: !!sv.invert, spot: sv.spot || 0 };
         const pc = this.track.piece(sv.piece);
         if (!pc) return;
         if (pc.t === 'LX') { const k = `lx${pc.id}`; if (!this.xingServos.has(k)) this.xingServos.set(k, []); this.xingServos.get(k).push(link); }
-        else this.servoLinks.set(sv.piece, link);
+        else { if (!this.servoLinks.has(sv.piece)) this.servoLinks.set(sv.piece, []); this.servoLinks.get(sv.piece).push(link); }
       });
       this.mod(id).pixels = hw.chainPixels;
     }
@@ -133,7 +138,7 @@ export class Controller {
     for (const cfg of this.layout.trains) {
       const prev = old.get(cfg.uid);
       this.trains.set(cfg.uid, prev ? { ...prev, cfg } : {
-        cfg, pos: null, fwd: 1, v: 0, power: 0, throttle: 0, mode: cfg.mode || 'auto',
+        cfg, pos: null, fwd: 1, v: 0, power: 0, throttle: 0, mode: this.opMode === 'auto' ? (cfg.mode || 'auto') : 'manual',
         cal: cfg.cal || DEFAULT_CAL, sent: null, sentAt: -99, dwellUntil: 0, served: null, waitAt: null, status: 'not on the track',
       });
     }
@@ -271,6 +276,26 @@ export class Controller {
     this.update();
   }
 
+  setOpMode(mode) {
+    if (!['auto', 'semi', 'manual'].includes(mode) || mode === this.opMode) return;
+    this.opMode = mode;
+    this.autoRoute = mode === 'auto';
+    for (const st of this.trains.values()) { st.mode = mode === 'auto' ? (st.cfg.mode || 'auto') : 'manual'; st.throttle = 0; }
+    if (mode === 'manual') for (const h of this.heads) h.manual = h.aspect === 'G' ? 'G' : 'R';
+    this.log(`Operating mode: ${{ auto: 'automatic', semi: 'semi-automatic', manual: 'manual' }[mode]}`);
+    this.update();
+  }
+
+  // Manual mode only: set a signal's aspect, or open/close a crossing by hand.
+  setAspect(key, a) { const h = this.heads.find((x) => x.key === key); if (h) { h.manual = a; this.update(); } }
+  setCrossing(uid, closed) {
+    const x = this.xings.get(uid);
+    if (!x || x.closed === !!closed) return;
+    x.closed = !!closed; x.since = this.now(); this.driveCrossing(uid, closed ? 1 : 0);
+    this.log(`level crossing ${x.cfg.name || ''} ${closed ? 'closing' : 'opening'} (by hand)`);
+    this.update();
+  }
+
   setMode(uid, mode) { const st = this.trains.get(uid); if (st) { st.mode = mode; st.throttle = 0; } }
   setThrottle(uid, v) { const st = this.trains.get(uid); if (st) st.throttle = v; }
   stopAll() { for (const st of this.trains.values()) { st.mode = 'manual'; st.throttle = 0; this.sendPower(st, 0, true); } this.log('All trains stopped', 'warn'); }
@@ -350,9 +375,10 @@ export class Controller {
       const a = this.ahead(st);
       const cruise = (st.mode === 'auto' ? (st.cfg.cruise ?? 70) : Math.abs(st.throttle)) / 100 * st.cal;
       const allowed = Math.sqrt(2 * PLAN_DECEL * Math.max(0, a.stop));
-      let v = Math.min(cruise * a.limit, allowed);
+      const free = this.opMode === 'manual';                   // manual: the driver alone decides
+      let v = free ? cruise : Math.min(cruise * a.limit, allowed);
       if (st.waitAt) v = Math.min(v, st.cal * MIN_POWER / 100);   // expected a sensor by now: creep until it reports
-      if (a.stop < 1) v = 0;                                   // at the mark: power off, let it roll to a stop
+      if (a.stop < 1 && !free) v = 0;                          // at the mark: power off, let it roll to a stop
       if (st.mode === 'manual' && st.throttle === 0) v = 0;
       if (now < st.dwellUntil) v = 0;
       let p = v < 0.4 ? 0 : Math.min(100, Math.max(MIN_POWER, (100 * v) / st.cal));
@@ -425,6 +451,7 @@ export class Controller {
 
   // ---- level crossings ---------------------------------------------------------
   crossingsUpdate() {
+    if (this.opMode === 'manual') return;   // opened and closed by hand
     const now = this.now();
     for (const [uid, x] of this.xings) {
       const at = x.cfg.at;
@@ -466,27 +493,40 @@ export class Controller {
     const sw = this.switches.get(pieceId);
     if (!sw || sw.moving) return false;
     if (sw.pos === pos) return true;
-    const link = this.servoLinks.get(pieceId);
-    if (!link) {                      // points with no servo: just record the new state
+    const def = this.track.def(pieceId);
+    const links = this.servoLinks.get(pieceId) || [];
+    if (!links.length) {              // points with no servo: just record the new state
       sw.pos = pos;
       for (const fn of this.listeners) fn({ type: 'manualSwitch', piece: pieceId, pos });
       return true;
     }
     sw.moving = true; sw.target = pos; sw.started = this.now();
-    this.bus.publish(`train/module/${link.mod}/cmd/servo`, { i: link.i, pos: pos ^ (link.invert ? 1 : 0) });
-    this.log(`points ${pieceId} → ${pos ? 'diverging' : 'straight'}${why ? ` (${why})` : ''}`);
+    sw.waiting = new Set();
+    for (const l of links) {
+      const want = servoPosFor(def, l.spot, pos);
+      sw.waiting.add(`${l.mod}:${l.i}`);
+      this.bus.publish(`train/module/${l.mod}/cmd/servo`, { i: l.i, pos: want ^ (l.invert ? 1 : 0) });
+    }
+    this.log(`points ${pieceId} → ${stateName(def, pos)}${why ? ` (${why})` : ''}`);
     return true;
   }
 
   onServo(id, m) {
     if (!m.done) return;
-    for (const [pieceId, link] of this.servoLinks) {
-      if (link.mod === id && link.i === m.i) {
-        const sw = this.switches.get(pieceId);
-        sw.pos = (m.pos ?? 0) ^ (link.invert ? 1 : 0);
-        sw.moving = false;
-        this.update();
+    for (const [pieceId, links] of this.servoLinks) {
+      const l = links.find((x) => x.mod === id && x.i === m.i);
+      if (!l) continue;
+      const sw = this.switches.get(pieceId), def = this.track.def(pieceId);
+      const at = (m.pos ?? 0) ^ (l.invert ? 1 : 0);
+      if (sw.moving) {
+        sw.waiting.delete(`${id}:${m.i}`);
+        if (!sw.waiting.size) { sw.pos = sw.target; sw.moving = false; }
+      } else if (links.length === 1) {
+        // a lone servo moved by itself (or reported after a restart): read the points from it
+        const st = [...Array(def.nStates).keys()].find((s) => servoPosFor(def, l.spot, s) === at);
+        if (st !== undefined && servoPosFor(def, l.spot, sw.pos) !== at) sw.pos = st;
       }
+      this.update();
     }
   }
 
@@ -511,8 +551,8 @@ export class Controller {
         if (sw.moving) moving = true;
         const path = def.paths[sp.p];
         const entryK = sp.dir > 0 ? path.from : path.to;
-        if (si > 0 && entryK !== 0 && states(sp.id) !== sp.p) against = sp.id;
-        if (entryK === 0) facing.push(sp.id);
+        if (si > 0 && !def.facing[entryK] && states(sp.id) !== def.pathState[sp.p]) against = sp.id;
+        if (def.facing[entryK]) facing.push(sp.id);
       }
       const lo = Math.min(sp.s0, sp.s1), hi = Math.max(sp.s0, sp.s1), k = `${sp.id}:${sp.p}`;
       const evs = [];
@@ -550,6 +590,7 @@ export class Controller {
     // pass 2: caution if the next signal is red or the line ends
     for (const h of this.heads) {
       let a = this.hold || h.red ? 'R' : h.blk.dead || (h.blk.next && h.blk.next.red) ? 'A' : 'G';
+      if (this.opMode === 'manual' && !this.hold) a = h.manual || 'R';
       if (h.head.lights === 2 && a === 'A') a = 'G';
       h.aspect = a;
     }
@@ -577,8 +618,7 @@ export class Controller {
       if (b.against) {
         if (free(b.against)) {
           const def = this.track.def(b.against);
-          const needed = this.track.route({ ...h.head.at, dir: h.head.dir }, 800, this.states).spans.find((sp) => sp.id === b.against).p;
-          void def;
+          const needed = def.pathState[this.track.route({ ...h.head.at, dir: h.head.dir }, 800, this.states).spans.find((sp) => sp.id === b.against).p];
           if (this.setSwitch(b.against, needed, `route for signal ${h.key}`)) claimed.add(b.against);
         }
         claimed.add(b.against);
@@ -587,13 +627,18 @@ export class Controller {
       if (h.occupied && !b.moving) {
         for (const sid of b.facing) {
           if (!free(sid)) continue;
-          const alt = 1 - this.states(sid);
-          const st = (id) => (id === sid ? alt : this.states(id));
-          const ab = this.block(h, st);
-          if (!ab.against && ![...ab.sections].some((s) => this.occ[s] > 0)) {
-            if (this.setSwitch(sid, alt, `alternative route for ${h.key}`)) claimed.add(sid);
-            break;
+          const n = this.track.def(sid).nStates;
+          let done = false;
+          for (let k = 1; k < n && !done; k++) {     // try each other way the points can lie
+            const alt = (this.states(sid) + k) % n;
+            const st = (id) => (id === sid ? alt : this.states(id));
+            const ab = this.block(h, st);
+            if (!ab.against && ![...ab.sections].some((s) => this.occ[s] > 0)) {
+              if (this.setSwitch(sid, alt, `alternative route for ${h.key}`)) claimed.add(sid);
+              done = true;
+            }
           }
+          if (done) break;
         }
       }
     }

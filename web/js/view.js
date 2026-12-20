@@ -76,10 +76,11 @@ export function drawPiece(parent, pc, opts = {}) {
   const def = PIECES[pc.t];
   const paths = def.paths.map((_, i) => i);
   // draw inactive route first so the active one sits on top
-  if (def.isSwitch && opts.active != null) paths.sort((a, b) => (a === opts.active ? 1 : 0) - (b === opts.active ? 1 : 0));
+  const on = (pi) => def.pathState[pi] === opts.active;
+  if (def.isSwitch && opts.active != null) paths.sort((a, b) => (on(a) ? 1 : 0) - (on(b) ? 1 : 0));
   for (const pi of paths) {
     const pts = pathPoints(pc, pi, 1);
-    const sub = el('g', { class: def.isSwitch && opts.active != null && pi !== opts.active ? 'trk-route-off' : '' }, g);
+    const sub = el('g', { class: def.isSwitch && opts.active != null && !on(pi) ? 'trk-route-off' : '' }, g);
     el('polyline', { points: ptsAttr(pts), class: 'trk-ballast' }, sub);
     el('polyline', { points: ptsAttr(pts), class: 'trk-sleepers' }, sub);
     el('polyline', { points: ptsAttr(offsetPts(pts, 2.6)), class: 'trk-rail' }, sub);

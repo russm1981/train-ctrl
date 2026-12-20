@@ -1,11 +1,11 @@
 // Layout model: placed pieces, how they connect, and walking along the track.
-import { PIECES, worldConns, placeAt, pathPose, pathPoints, angDiff, servoSpot } from './pieces.js';
+import { PIECES, worldConns, placeAt, pathPose, pathPoints, angDiff, servoSpots } from './pieces.js';
 
 export const LINK_TOL = 0.35;      // studs
 export const LINK_ANGLE_TOL = 2;   // degrees
 
 export function emptyLayout() {
-  return { version: 3, name: 'My layout', pieces: [], modules: [], trains: [], platformSegs: [], stations: [], nextId: 1 };
+  return { version: 3, name: 'My layout', pieces: [], modules: [], trains: [], platformSegs: [], stations: [], settings: { opMode: 'auto' }, nextId: 1 };
 }
 
 export class Track {
@@ -130,11 +130,14 @@ export class Track {
   }
 
   pathLen(id, p) { return this.def(id).paths[p].len; }
-  servoSpotOf(pc) { return servoSpot(typeof pc === 'object' ? pc : this.piece(pc)); }
+  // Servo spots of a piece: [{x,y,i,label}]; servoSpotOf(pc, i) is one of them (or null).
+  servoSpotsOf(pc) { return servoSpots(typeof pc === 'object' ? pc : this.piece(pc)); }
+  servoSpotOf(pc, i = 0) { return this.servoSpotsOf(pc)[i] || null; }
   pose(pos) { return pathPose(this.piece(pos.id), pos.p, pos.s); }
 
   // Which path to take when entering piece id through connector k.
-  // states: function(pieceId) -> switch position (0 straight / 1 diverging)
+  // states: function(pieceId) -> switch state; at a connector where several paths start,
+  // state n takes the n-th of them (see pathState in pieces.js)
   enter(id, k, states) {
     const d = this.def(id);
     let cands = d.paths.map((p, i) => ({ p, i })).filter(({ p }) => p.from === k || p.to === k);
@@ -224,8 +227,8 @@ export class Track {
     const bom = new Map();
     for (const pc of this.pieces) {
       const d = PIECES[pc.t];
-      const key = d.isSwitch ? `${pc.t}${pc.m ? 'L' : 'R'}` : pc.t;
-      const name = d.isSwitch ? `${d.name} ${pc.m ? 'left' : 'right'}` : d.name;
+      const key = d.handed ? `${pc.t}${pc.m ? 'L' : 'R'}` : pc.t;
+      const name = d.handed ? `${d.name} ${pc.m ? 'left' : 'right'}` : d.name;
       if (!bom.has(key)) bom.set(key, { key, t: pc.t, m: pc.m, name, part: d.part, third: !!d.third, n: 0 });
       bom.get(key).n++;
     }
@@ -270,10 +273,9 @@ export function buildSections(track, points) {
         junction.get(jk).push(seg);
       }
     });
-    if (d.isCrossing) {   // a train on a crossing blocks both routes
-      const a = `${pc.id}:0:${(cuts.get(`${pc.id}:0`) || []).filter((s) => s < 8).length}`;
-      const b = `${pc.id}:1:${(cuts.get(`${pc.id}:1`) || []).filter((s) => s < 8).length}`;
-      union(a, b);
+    if (d.isCrossing) {   // a train on a crossing blocks every route through the middle
+      const mid = d.paths.map((path, pi) => `${pc.id}:${pi}:${(cuts.get(`${pc.id}:${pi}`) || []).filter((s) => s < path.len / 2).length}`);
+      for (let i = 1; i < mid.length; i++) union(mid[0], mid[i]);
     }
   }
   for (const segs of junction.values()) for (let i = 1; i < segs.length; i++) union(segs[0], segs[i]);

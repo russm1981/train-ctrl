@@ -63,7 +63,9 @@ straight('S16', 16, '53401', { bl: '53401', cat: 'lego', label: 'Straight' });
 straight('S8', 8, 'Half straight (BrickTracks / 4DBrix)', { third: true, cat: 'straights', label: 'S8 half' });
 straight('S4', 4, 'Quarter straight (BrickTracks)', { third: true, cat: 'straights', label: 'S4 quarter' });
 // Level crossing: a straight with road plates either side and a barrier servo beside it.
-straight('LX', 16, 'Straight 53401 + road plates', { bl: '53401', cat: 'crossings', label: 'Level crossing', isLevelCrossing: true, servoSpot: [20, -12] });   // beside the barrier post
+// Two half-barriers, one each side of the track, each with its own servo beside its post.
+straight('LX', 16, 'Straight 53401 + road plates', { bl: '53401', cat: 'crossings', label: 'Level crossing', isLevelCrossing: true,
+  servos: [{ at: [0.2, -9], label: 'Barrier A' }, { at: [15.8, 9], label: 'Barrier B' }] });   // at each barrier's post
 
 const curve = (id, r, part, extra = {}) =>
   def(id, { name: `Curve R${r}`, group: 'Curves', r, part, conns: [[0, 0, 180]],
@@ -75,17 +77,83 @@ for (const r of [56, 72, 88, 104, 120]) curve(`C${r}`, r, `R${r} (BrickTracks)`,
 // LEGO switch 53404 (right) / 53407 (left, = mirrored).
 // Straight route 32 studs; diverging route is two reversed R40 arcs (36.87 deg out, 14.37 back),
 // ending at (32.69, 12.96) at 22.5 deg, so switch + R40 return curve gives 16-stud track spacing.
-def('SW', { name: 'Switch', group: 'Switches', part: '53404 (R) / 53407 (L)', bl: '53404', blL: '53407', isSwitch: true, cat: 'lego',
-  servoSpot: [10, -8],   // beside the points, on the side away from the diverging route
+const SW_DIV = [['A', 40, 36.8699], ['A', 40, -14.3699]];
+const mirrorSegs = (segs) => segs.map(([k, a, b]) => (k === 'A' ? [k, a, -b] : [k, a]));
+// An S-bend of two reversed R40 arcs that steps across to the next track 16 studs over in 48 studs.
+const S_BEND = [['A', 40, 36.8699], ['A', 40, -36.8699]];
+
+// Switches. Each path belongs to a switch state (pathState); a servo is thrown in the states listed in `on`.
+// Where more than one path starts at a connector, the order of those paths is the order of the states.
+def('SW', { name: 'Switch', group: 'Switches', part: '53404 (R) / 53407 (L)', bl: '53404', blL: '53407', isSwitch: true, handed: true, cat: 'lego',
+  states: ['straight', 'diverging'],
+  servos: [{ at: [8, -8], label: 'Points', on: [1] }],
   conns: [[0, 0, 180], [32, 0, 0]],
   paths: [
     { from: 0, to: 1, segs: [['L', 32]] },
-    { from: 0, segs: [['A', 40, 36.8699], ['A', 40, -14.3699]] },
+    { from: 0, segs: SW_DIV },
+  ] });
+
+def('SW3', { name: 'Three-way switch', group: 'Switches', part: 'Three-way switch (third party)', third: true, isSwitch: true, cat: 'specials', label: 'Three-way',
+  states: ['straight', 'right', 'left'],
+  servos: [{ at: [6, -9], label: 'Right points', on: [1] }, { at: [12, 9], label: 'Left points', on: [2] }],
+  conns: [[0, 0, 180], [32, 0, 0]],
+  paths: [
+    { from: 0, to: 1, segs: [['L', 32]] },
+    { from: 0, segs: SW_DIV },
+    { from: 0, segs: mirrorSegs(SW_DIV) },
+  ] });
+
+def('WYE', { name: 'Wye switch', group: 'Switches', part: 'Y switch (third party)', third: true, isSwitch: true, cat: 'specials', label: 'Wye',
+  states: ['right', 'left'],
+  servos: [{ at: [4, -9], label: 'Points', on: [1] }],
+  conns: [[0, 0, 180]],
+  paths: [
+    { from: 0, segs: [['A', 40, 22.5]] },
+    { from: 0, segs: [['A', 40, -22.5]] },
+  ] });
+
+// Crossovers between two parallel tracks 16 studs apart.
+def('XO', { name: 'Crossover', group: 'Switches', part: 'Single crossover (third party)', third: true, isSwitch: true, handed: true, cat: 'specials', label: 'Crossover',
+  states: ['straight', 'crossover'],
+  servos: [{ at: [8, -8], label: 'Points A', on: [1] }, { at: [40, 24], label: 'Points B', on: [1] }],
+  conns: [[0, 0, 180], [48, 0, 0], [0, 16, 180], [48, 16, 0]],
+  paths: [
+    { from: 0, to: 1, segs: [['L', 48]] },
+    { from: 2, to: 3, segs: [['L', 48]] },
+    { from: 0, to: 3, segs: S_BEND },
+  ] });
+
+def('DXO', { name: 'Double crossover', group: 'Switches', part: 'Double (scissors) crossover (third party)', third: true, isSwitch: true, isCrossing: true, cat: 'specials', label: 'Double crossover',
+  states: ['straight', 'crossover'],
+  servos: [{ at: [8, -8], label: 'Points A', on: [1] }, { at: [40, -8], label: 'Points B', on: [1] }, { at: [8, 24], label: 'Points C', on: [1] }, { at: [40, 24], label: 'Points D', on: [1] }],
+  conns: [[0, 0, 180], [48, 0, 0], [0, 16, 180], [48, 16, 0]],
+  paths: [
+    { from: 0, to: 1, segs: [['L', 48]] },
+    { from: 2, to: 3, segs: [['L', 48]] },
+    { from: 0, to: 3, segs: S_BEND },
+    { from: 2, to: 1, segs: mirrorSegs(S_BEND) },
   ] });
 
 def('X90', { name: 'Crossing 90°', group: 'Specials', part: '32087 (9V) / BrickTracks X', third: true, isCrossing: true, cat: 'specials', label: 'Crossing 90°',
   conns: [[0, 0, 180], [16, 0, 0], [8, -8, 270], [8, 8, 90]],
   paths: [{ from: 0, to: 1, segs: [['L', 16]] }, { from: 2, to: 3, segs: [['L', 16]] }] });
+
+{ const c = 8 * Math.SQRT1_2;
+  def('X45', { name: 'Crossing 45°', group: 'Specials', part: 'Diamond crossing 45° (third party)', third: true, isCrossing: true, handed: true, cat: 'specials', label: 'Crossing 45°',
+    conns: [[0, 0, 180], [16, 0, 0], [8 - c, -c, 225], [8 + c, c, 45]],
+    paths: [{ from: 0, to: 1, segs: [['L', 16]] }, { from: 2, to: 3, segs: [['L', 16]] }] }); }
+
+// Work out, for every switch path, which state selects it.
+for (const d of Object.values(lib)) {
+  if (!d.isSwitch) continue;
+  d.pathState = d.paths.map(() => 0);
+  d.conns.forEach((_, k) => {
+    const at = d.paths.map((p, i) => ({ p, i })).filter(({ p }) => p.from === k || p.to === k);
+    if (at.length > 1) at.forEach(({ i }, n) => { d.pathState[i] = n; });
+  });
+  d.facing = d.conns.map((_, k) => d.paths.filter((p) => p.from === k || p.to === k).length > 1);
+  d.nStates = d.states.length;
+}
 
 export const PIECES = lib;
 
@@ -95,14 +163,27 @@ export const PALETTE = [
   { title: 'Stations and crossings', items: [['PLATFORM'], ['LX']] },
   { title: 'Third party · straights', items: [['S8'], ['S4']] },
   { title: 'Third party · wide curves', items: [56, 72, 88, 104, 120].flatMap((r) => [[`C${r}`, true], [`C${r}`, false]]) },
-  { title: 'Third party · specials', items: [['X90']] },
+  { title: 'Third party · switches', items: [['SW3'], ['WYE'], ['XO', false], ['XO', true], ['DXO']] },
+  { title: 'Third party · crossings', items: [['X90'], ['X45', false], ['X45', true]] },
 ];
 
-// World position of a piece's servo spot (switches and level crossings), or null.
-export function servoSpot(pc) {
+// World positions of a piece's servo spots: [{x, y, i, label}] (empty for plain track).
+export function servoSpots(pc) {
   const d = lib[pc.t];
-  if (!d.servoSpot) return null;
-  return toWorld(pc, d.servoSpot[0], d.servoSpot[1], 0);
+  return (d.servos || []).map((sv, i) => ({ ...toWorld(pc, sv.at[0], sv.at[1], 0), i, label: sv.label }));
+}
+
+// Where servo i of a piece sits for switch state st: 1 thrown, 0 normal.
+export function servoPosFor(d, i, st) { return d.servos?.[i]?.on?.includes(st) ? 1 : 0; }
+
+// Name of a switch state, e.g. "diverging".
+export function stateName(d, st) { return d.states?.[st] ?? String(st); }
+
+// Label for a placed piece, with its hand where it has one.
+export function pieceLabel(pc) {
+  const d = lib[pc.t];
+  const base = d.group === 'Curves' ? `R${d.r}` : d.label || d.name;
+  return d.handed || d.group === 'Curves' ? `${base} ${pc.m ? 'left' : 'right'}` : base;
 }
 
 export function bricklinkUrl(pieceId, mirrored) {

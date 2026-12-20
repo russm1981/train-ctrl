@@ -138,3 +138,12 @@ input[type=range] { width: 100%; }
 .drag-ghost { position: fixed; z-index: 50; pointer-events: none; opacity: .85; box-shadow: 0 6px 18px rgba(0,0,0,.2); }
 .trk-clash .trk-ballast { stroke: #e0473f; }
 .item .grow b { font-variant-numeric: tabular-nums; }
+
+/* Setup: operating mode cards */
+.card.opmode { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.card.opmode input { margin-top: 3px; }
+.card.opmode.on { border-color: var(--accent2, #0055bf); box-shadow: 0 0 0 1px var(--accent2, #0055bf) inset; }
+.card.opmode .muted { margin-top: 3px; line-height: 1.35; }
+.btn.aspect.on.aR { background: #d01012; color: #fff; border-color: #d01012; }
+.btn.aspect.on.aA { background: #f2a900; color: #000; border-color: #f2a900; }
+.btn.aspect.on.aG { background: #237841; color: #fff; border-color: #237841; }
