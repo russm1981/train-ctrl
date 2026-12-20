@@ -17,6 +17,7 @@ const XING_APPROACH = 70;  // studs: close a level crossing when a train is this
 // The estimate drifts between sensors (speed calibration is never exact), so a train stops short
 // of a red signal by a margin that grows with the distance since its position was last confirmed.
 const DRIFT = 0.14, MAX_MARGIN = 45;
+const DRIFT_NEW = 0.25;   // until a train's speed has been measured, its estimate may be out by a quarter
 
 export class Controller {
   constructor(bus, track, layout, opts = {}) {
@@ -314,9 +315,19 @@ export class Controller {
     const look = Math.max(90, (st.v * st.v) / (2 * PLAN_DECEL) + 60);
     const r = this.track.route(st.pos, look, this.states);
     let stop = Infinity, why = '', limit = 1, platform = null, platD = null;
-    const margin = 3 + Math.min(MAX_MARGIN, DRIFT * ((st.odo || 0) - (st.syncOdo ?? -1e9)));
-    for (const sp of r.spans) {
+    const margin = 3 + Math.min(MAX_MARGIN, ((st.calN || 0) >= 2 || st.cfg.cal ? DRIFT : DRIFT_NEW) * ((st.odo || 0) - (st.syncOdo ?? -1e9)));
+    for (let i = 0; i < r.spans.length; i++) {
+      const sp = r.spans[i];
       const lo = Math.min(sp.s0, sp.s1), hi = Math.max(sp.s0, sp.s1), k = `${sp.id}:${sp.p}`;
+      // points ahead set against a train coming from their trailing side: it would force them over
+      // (or come off), so hold it short, unless people set everything themselves
+      if (i > 0 && this.opMode !== 'manual') {
+        const d = this.track.def(sp.id), path = d.paths[sp.p], kin = sp.dir > 0 ? path.from : path.to;
+        const sw = this.switches.get(sp.id);
+        if (d.isSwitch && !d.facing[kin] && (sw?.moving || this.states(sp.id) !== d.pathState[sp.p]) && sp.d0 - margin < stop) {
+          stop = sp.d0 - margin; why = 'points set against it';
+        }
+      }
       for (const h of this.headsOn.get(k) || []) {
         if (h.head.dir !== sp.dir || h.head.at.s < lo || h.head.at.s > hi) continue;
         const d = sp.d0 + Math.abs(h.head.at.s - sp.s0);
@@ -447,6 +458,7 @@ export class Controller {
     const cal = (m.v / 8) / (Math.abs(site.steadyPower) / 100);
     const step = Math.max(-0.08, Math.min(0.08, cal / st.cal - 1));
     st.cal *= 1 + 0.5 * step;
+    st.calN = (st.calN || 0) + 1;
   }
 
   // ---- level crossings ---------------------------------------------------------

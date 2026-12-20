@@ -73,7 +73,7 @@ export function passingLoop() {
       uid: 'm3', name: 'far-side', mac: '', x: 122, y: 68,
       detectors: [det('d7', bottom[6], 4), det('d8', bottom[6], 12)],
       nfc: 'd7',
-      strings: [[sig('s4', bottom[5], 14, 'd7')], [{ uid: 'i1', xing: lx.id }]],
+      strings: [[sig('s4', bottom[5], 14, 'd7')], [{ uid: 'i1', xing: lx.id, side: 0 }, { uid: 'i2', xing: lx.id, side: 1 }]],
       servos: [{ piece: lx.id, spot: 0, invert: false }, { piece: lx.id, spot: 1, invert: false }],
     },
   ];

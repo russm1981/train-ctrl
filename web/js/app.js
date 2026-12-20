@@ -230,7 +230,7 @@ function renderScenery() {
 
   // servo spots (Modules tab only): one circle per servo the piece needs, filled once a module's servo is there
   if (S.tab !== 'modules') return;
-  const placingServo = S.drag?.kind === 'servo' || S.mode?.kind === 'servo';
+  const placingServo = ['servo', 'points', 'junction', 'xingset'].includes(S.drag?.kind || S.mode?.kind);
   for (const pc of S.layout.pieces) for (const sp of S.track.servoSpotsOf(pc)) {
     const own = servoOwner(pc.id, sp.i);
     if (own) {
@@ -435,7 +435,10 @@ function updateHint() {
   let h = '';
   if (m?.kind === 'platform') h = 'Click a green spot to add a platform piece there. Keep clicking to make the platform longer. Esc when done.';
   else if (m?.kind === 'detector') h = 'Click the track to put the detector there. Esc to cancel.';
-  else if (m?.kind === 'nfc') h = "Click one of this module's detectors to put the NFC reader with it. Esc to cancel.";
+  else if (m?.kind === 'nfc') h = 'Click a detector to add an NFC reader to it. Esc to cancel.';
+  else if (m?.kind === 'points') h = 'Click a set of points to give it its servos. Esc to cancel.';
+  else if (m?.kind === 'junction') h = 'Click a set of points: it gets its servos and a signal on each way in. Esc to cancel.';
+  else if (m?.kind === 'xingset') h = 'Click a level crossing: it gets a servo for each barrier and road lights on both sides. Esc to cancel.';
   else if (m?.kind === 'signal') h = 'Click beside the track: the signal stands on that side and faces trains that keep it on their left. Esc to cancel.';
   else if (m?.kind === 'servo') h = 'Click an empty circle beside a set of points or a level crossing. Esc to cancel.';
   else if (m?.kind === 'placeSite') h = `Click the track to place a ${m.pair ? 'sensor pair (direction and speed)' : 'single sensor'}. Esc to cancel.`;
@@ -530,9 +533,63 @@ function sideTrack(side) {
   }
 }
 
+// Accessory packages: what you drag onto the plan. Each brings its parts; modules are found or made for them.
+const PACKAGES = [
+  { group: 'Signals', items: [
+    { key: 'sig2', label: 'Signal · 2 lights', spec: { kind: 'signal', lights: 2, auto: false, both: false }, hint: 'A plain two-light signal, with no detector of its own. Drop it beside the track: it faces trains that keep it on their left.' },
+    { key: 'sig3', label: 'Signal · 3 lights', spec: { kind: 'signal', lights: 3, auto: false, both: false }, hint: 'A plain three-light signal, with no detector of its own.' },
+    { key: 'asig2', label: 'Automated · 2 lights, one way', spec: { kind: 'signal', lights: 2, auto: true, both: false }, hint: 'Signal plus a detector just past it, so it knows when a train has gone by.' },
+    { key: 'asig3', label: 'Automated · 3 lights, one way', spec: { kind: 'signal', lights: 3, auto: true, both: false }, hint: 'Three-light signal plus a detector just past it.' },
+    { key: 'asig2b', label: 'Automated · 2 lights, both ways', spec: { kind: 'signal', lights: 2, auto: true, both: true }, hint: 'Two heads back to back on one post, with a detector at the post: for track used in both directions.' },
+    { key: 'asig3b', label: 'Automated · 3 lights, both ways', spec: { kind: 'signal', lights: 3, auto: true, both: true }, hint: 'Two three-light heads back to back, with a detector at the post.' },
+  ] },
+  { group: 'Points and crossings', items: [
+    { key: 'points', label: 'Points motor', spec: { kind: 'points' }, hint: 'Drop on a set of points: one servo for each set of blades it has (a three-way switch or crossover needs two, a double crossover four).' },
+    { key: 'junction', label: 'Junction set', spec: { kind: 'junction' }, hint: 'Drop on a set of points: its servos, an automated three-light signal in front of the points (it shows the route), and an automated two-light signal on each leg leading back into them so trains wait clear of the junction.' },
+    { key: 'xing', label: 'Level crossing set', spec: { kind: 'xingset' }, hint: 'Drop on a level crossing: a servo for each barrier and a pair of flashing road lights on each side.' },
+  ] },
+  { group: 'Detection', items: [
+    { key: 'det', label: 'Detector', spec: { kind: 'detector' }, hint: 'An infrared train detector, dropped on the track. Signals bring their own, so add these for extra places to know where trains are.' },
+    { key: 'nfc', label: 'NFC reader', spec: { kind: 'nfc' }, hint: 'An extra for a detector: drop it on one and it reads each train\'s tag there, so the system knows which train it is.' },
+  ] },
+];
+
+function pkgIcon(key) {
+  const head = (x, y, n, lit) => `<rect x="${x - 3.5}" y="${y}" width="7" height="${n * 5.5 + 1.5}" rx="2" fill="#26292e"/>` + Array.from({ length: n }, (_, i) => `<circle cx="${x}" cy="${y + 3.5 + i * 5.5}" r="1.9" fill="${['#e8312f', '#f2a900', '#2fa84f'][n === 2 ? (i ? 2 : 0) : i]}" opacity="${lit === i ? 1 : 0.85}"/>`).join('');
+  const post = (x, top) => `<rect x="${x - 0.8}" y="${top}" width="1.6" height="${34 - top}" fill="#6b6f75"/>`;
+  const rail = '<rect x="2" y="34" width="44" height="5" rx="1" fill="#9a9ea3"/><line x1="2" y1="35.5" x2="46" y2="35.5" stroke="#55595f" stroke-width="0.8"/><line x1="2" y1="37.5" x2="46" y2="37.5" stroke="#55595f" stroke-width="0.8"/>';
+  const det = (x) => `<rect x="${x - 3}" y="31" width="6" height="11" rx="1" fill="#0055bf"/><circle cx="${x}" cy="34" r="1" fill="#9fd0ff"/>`;
+  const servo = (x, y) => `<rect x="${x - 4.5}" y="${y - 3}" width="9" height="6" rx="1" fill="#0055bf"/><rect x="${x - 1}" y="${y - 6}" width="2" height="4" fill="#26292e"/>`;
+  const sw = '<path d="M4 34 H44 M4 34 Q20 34 30 26 L40 20" stroke="#9a9ea3" stroke-width="4" fill="none"/>';
+  const body = {
+    sig2: rail + post(24, 12) + head(24, 4, 2), sig3: rail + post(24, 14) + head(24, 2, 3),
+    asig2: rail + post(18, 12) + head(18, 4, 2) + det(34), asig3: rail + post(18, 14) + head(18, 2, 3) + det(34),
+    asig2b: rail + post(24, 12) + head(19, 4, 2) + head(29, 4, 2) + det(24), asig3b: rail + post(24, 14) + head(19, 2, 3) + head(29, 2, 3) + det(24),
+    points: sw + servo(12, 22),
+    junction: sw + servo(30, 42) + post(10, 14) + head(10, 2, 3) + det(18),
+    xing: '<rect x="15" y="4" width="18" height="40" rx="1.5" fill="#5b5e63"/><rect x="2" y="21" width="44" height="6" fill="#9a9ea3"/>' + '<line x1="13" y1="13" x2="34" y2="13" stroke="#d01012" stroke-width="2.2" stroke-dasharray="3 2"/><line x1="14" y1="35" x2="35" y2="35" stroke="#d01012" stroke-width="2.2" stroke-dasharray="3 2"/>' + servo(10, 13) + servo(38, 35),
+    det: rail + det(24), nfc: rail + det(24) + '<path d="M30 22 a7 7 0 0 1 0 10 M33 19 a11 11 0 0 1 0 16" stroke="#7b3fa0" stroke-width="1.6" fill="none"/>',
+  }[key];
+  return html(document.createElement('span'), `<svg viewBox="0 0 48 46" width="48" height="46">${body}</svg>`).firstChild;
+}
+
 function sideModules(side) {
+  html(side, '<h2>Accessories</h2><p class="muted">Drag one onto the plan, or click it and then click the plan. Each brings everything it needs, and is wired to the nearest module with room: a new module is added when none is close enough.</p>');
+  for (const g of PACKAGES) {
+    html(side, `<div class="pal-title muted">${g.group}</div>`);
+    const pal = document.createElement('div'); pal.className = 'palette acc';
+    for (const it of g.items) {
+      const b = document.createElement('button'); b.className = 'piece-btn acc-btn'; b.title = it.hint;
+      b.append(pkgIcon(it.key)); html(b, `<span>${esc(it.label)}</span>`);
+      if (S.mode?.pkg === it.key) b.classList.add('on');
+      b.addEventListener('pointerdown', (e) => startDrag(e, { ...it.spec, pkg: it.key }, b));
+      pal.append(b);
+    }
+    side.append(pal);
+  }
+
   html(side, '<h2>Modules</h2>');
-  const add = document.createElement('button'); add.className = 'btn primary'; add.textContent = '+ Add module';
+  const add = document.createElement('button'); add.className = 'btn small'; add.textContent = '+ Add an empty module';
   add.onclick = () => {
     snapshot();
     const n = S.layout.modules.length + 1;
@@ -541,7 +598,7 @@ function sideModules(side) {
     changed(); renderAll();
   };
   side.append(add);
-  html(side, '<p class="muted">Each module has 3 detectors, 1 NFC reader, 2 signal strings of up to 5 signals, and 2 servos. Select a module, then drag its parts onto the plan.</p>');
+  html(side, '<p class="muted">Each module drives up to 3 detectors, 1 NFC reader, 2 signal strings of 5 heads each, and 2 servos. Select one to see its parts; new accessories go to it first if it is close and has room.</p>');
 
   if (S.claim) {
     const box = html(document.createElement('div'), `<b>A module pressed its BOOT button</b> <span class="muted">(${esc(S.claim)})</span><br>Which module on the plan is it?`);
@@ -580,30 +637,15 @@ function moduleCard(card, m, u) {
   name.onchange = () => { snapshot(); m.name = name.value.trim().replace(/[^\w-]+/g, '-') || m.name; changed(); renderAll(); };
   if (S.focusName) { S.focusName = false; setTimeout(() => { name.focus(); name.select(); }, 0); }
 
-  html(card, '<div class="muted" style="margin:8px 0 4px;font-weight:600">Parts to place: drag onto the plan</div>');
-  const tray = document.createElement('div'); tray.className = 'tray';
-  const chip = (label, left, max, spec, hint) => {
-    const c = html(document.createElement('button'), `<span>${label}</span><b>${left}</b>`);
-    c.className = 'chip'; c.title = hint; c.disabled = left <= 0;
-    if (S.mode?.uid === m.uid && S.mode.kind === spec.kind && S.mode.chain === spec.chain) c.classList.add('on');
-    c.addEventListener('pointerdown', (e) => { if (left > 0) startDrag(e, { ...spec, uid: m.uid }, c); });
-    tray.append(c);
-    void max;
-  };
-  chip('Detector', LIMITS.detectors - u.detectors, LIMITS.detectors, { kind: 'detector' }, 'Drop on the track. A signal brings its own detector, so you only need these for extra places.');
-  chip('NFC reader', LIMITS.nfc - u.nfc, 1, { kind: 'nfc' }, "Drop on one of this module's detectors: it reads each train's tag there.");
-  chip('Signal · string 1', LIMITS.perString - u.strings[0], LIMITS.perString, { kind: 'signal', chain: 0 }, 'Drop beside the track. It faces trains that keep it on their left, and brings a detector just past it.');
-  chip('Signal · string 2', LIMITS.perString - u.strings[1], LIMITS.perString, { kind: 'signal', chain: 1 }, 'Drop beside the track. It faces trains that keep it on their left, and brings a detector just past it.');
-  chip('Servo', LIMITS.servos - u.servos, LIMITS.servos, { kind: 'servo' }, 'Drop into the empty circle beside a set of points or a level crossing.');
-  card.append(tray);
-
+  const meter = (label, n, max) => `<span class="meter${n >= max ? ' full' : ''}"><b>${n}/${max}</b> ${label}</span>`;
+  html(card, `<div class="meters">${meter('detectors', u.detectors, LIMITS.detectors)}${meter('NFC', u.nfc, LIMITS.nfc)}${meter('string 1', u.strings[0], LIMITS.perString)}${meter('string 2', u.strings[1], LIMITS.perString)}${meter('servos', u.servos, LIMITS.servos)}</div>`);
   // what's placed, with the string order that sets how the signals are wired
   const list = document.createElement('div'); list.style.marginTop = '8px';
   (m.strings || []).forEach((ch, c) => {
     if (!ch.length) return;
     html(list, `<div class="muted" style="margin-top:6px">String ${c + 1}: wired module → ${ch.map((_, i) => `${c + 1}.${i + 1}`).join(' → ')}</div>`);
     ch.forEach((it, i) => {
-      const row = html(document.createElement('div'), `<span class="grow"><b>${c + 1}.${i + 1}</b> ${it.xing ? `crossing lights · ${esc(S.track.piece(it.xing)?.name || 'level crossing')}` : `${it.lights}-light signal${it.both ? ', both ways' : ''}`}</span>`);
+      const row = html(document.createElement('div'), `<span class="grow"><b>${c + 1}.${i + 1}</b> ${it.xing ? `crossing lights ${it.side ? 'B' : 'A'} · ${esc(S.track.piece(it.xing)?.name || 'level crossing')}` : `${it.plain ? '' : 'automated '}${it.lights}-light signal${it.both ? ', both ways' : ''}`}</span>`);
       row.className = 'item';
       const mk = (label, fn, cls = 'btn small') => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.onclick = fn; row.append(b); };
       if (i > 0) mk('▲', () => { snapshot(); [ch[i - 1], ch[i]] = [ch[i], ch[i - 1]]; changed(); renderAll(); });
@@ -643,30 +685,103 @@ function sideOfTrack(near, p) {
 
 // Where a dragged part would land; null if nowhere sensible.
 function dropTarget(spec, p) {
-  const m = S.layout.modules.find((x) => x.uid === spec.uid);
   if (spec.kind === 'platform') return nearestSpot(platformSpots(), p);
   if (spec.kind === 'servo') return freeServoSpot(p);
   if (spec.kind === 'nfc') {
     let best = null;
-    for (const d of m?.detectors || []) {
+    for (const m of S.layout.modules) for (const d of m.detectors || []) {
+      if (!S.track.piece(d.at.id)) continue;
       const q = S.track.pose(d.at), dd = Math.hypot(q.x - p.x, q.y - p.y);
-      if (dd < 10 && (!best || dd < best.dd)) best = { d, q, dd };
+      if (dd < 10 && (!best || dd < best.dd)) best = { d, m, q, dd };
     }
     return best;
+  }
+  if (spec.kind === 'points' || spec.kind === 'junction' || spec.kind === 'xingset') {
+    const want = spec.kind === 'xingset' ? (pc) => pc.t === 'LX' : (pc) => PIECES[pc.t].isSwitch;
+    const near = S.track.nearest(p.x, p.y, 14, want);
+    if (!near) return null;
+    const pc = S.track.piece(near.id);
+    return { pc, near, free: S.track.servoSpotsOf(pc).filter((sp) => !servoOwner(pc.id, sp.i)) };
   }
   const near = S.track.nearest(p.x, p.y, spec.kind === 'signal' ? 14 : 8);
   if (!near) return null;
   return { near, dir: spec.kind === 'signal' ? sideOfTrack(near, p) : 0 };
 }
 
+// ---- which module drives a part ------------------------------------------------------
+const REACH = 60;   // studs (48 cm) from a module to the parts it drives
+
+function fits(m, need) {
+  const u = usage(m);
+  return u.detectors + (need.det || 0) <= LIMITS.detectors && u.nfc + (need.nfc || 0) <= LIMITS.nfc
+    && u.servos + (need.servos || 0) <= LIMITS.servos
+    && (!need.heads || u.strings.some((n) => n + need.heads <= LIMITS.perString));
+}
+
+// The module to wire a part (or a whole package) at pos to: the selected one if it is close and has
+// room, else the nearest that does, else a new one placed beside the track there.
+function moduleFor(pos, need) {
+  const ok = S.layout.modules.filter((m) => fits(m, need) && Math.hypot(m.x - pos.x, m.y - pos.y) <= REACH);
+  const sel = ok.find((m) => m.uid === S.modSel);
+  if (sel) return sel;
+  if (ok.length) return ok.sort((a, b) => Math.hypot(a.x - pos.x, a.y - pos.y) - Math.hypot(b.x - pos.x, b.y - pos.y))[0];
+  const names = new Set(S.layout.modules.map(modId));
+  let n = S.layout.modules.length + 1; while (names.has(`module-${n}`)) n++;
+  const near = S.track.nearest(pos.x, pos.y, 40), q = near ? S.track.pose(near) : pos;
+  const a = ((near ? q.h : 0) - 90) * Math.PI / 180, side = near && Math.hypot(pos.x - q.x, pos.y - q.y) > 0.5 && ((pos.x - q.x) * Math.cos(a) + (pos.y - q.y) * Math.sin(a)) < 0 ? -1 : 1;
+  const m = { uid: uid('m'), name: `module-${n}`, mac: '', x: q.x + side * 16 * Math.cos(a), y: q.y + side * 16 * Math.sin(a), detectors: [], nfc: null, strings: [[], []], servos: [] };
+  // keep clear of other module boxes
+  for (let k = 0; k < 12 && S.layout.modules.some((o) => Math.hypot(o.x - m.x, o.y - m.y) < 16); k++) { m.x += 14 * Math.cos(a + Math.PI / 2); m.y += 14 * Math.sin(a + Math.PI / 2); }
+  S.layout.modules.push(m);
+  S.newMods = (S.newMods || 0) + 1;
+  return m;
+}
+
+const leastString = (m, heads) => [0, 1].filter((c) => stringHeads(m.strings[c]) + heads <= LIMITS.perString).sort((a, b) => stringHeads(m.strings[a]) - stringHeads(m.strings[b]))[0];
+
+function addSignal(at, dir, o, force) {
+  const heads = o.both ? 2 : 1, pose = S.track.pose(at);
+  const m = force && fits(force, { heads, det: o.auto ? 1 : 0 }) ? force : moduleFor(pose, { heads, det: o.auto ? 1 : 0 });
+  const item = { uid: uid('s'), at: { id: at.id, p: at.p, s: +at.s.toFixed(2) }, dir, lights: o.lights, both: !!o.both, det: null, plain: !o.auto };
+  m.strings[leastString(m, heads)].push(item);
+  if (o.auto) attachDetector(m, item);
+  return { m, item };
+}
+
+function addServos(pc, spots, force) {
+  let m = force;
+  for (const sp of spots) {
+    if (!m || !fits(m, { servos: 1 })) m = moduleFor(sp, { servos: 1 });
+    m.servos.push({ piece: pc.id, spot: sp.i, invert: false });
+  }
+  return m;
+}
+
+// Signal positions round a set of points: in front of the points for trains about to take them, and
+// on each other leg for trains coming back into them, 8 studs out so their detectors sit just clear.
+function junctionSignals(pc) {
+  const d = PIECES[pc.t], out = [];
+  d.conns.forEach((_, k) => {
+    const l = S.track.linked(pc.id, k);
+    if (!l) return;
+    const e = S.track.enter(l.id, l.k, () => 0);
+    if (!e) return;
+    const r = S.track.route({ id: e.id, p: e.p, s: e.s, dir: e.dir }, 8, () => 0);
+    const last = r.spans[r.spans.length - 1];
+    out.push({ at: { id: last.id, p: last.p, s: last.s1 }, dir: -last.dir, lights: d.facing[k] ? 3 : 2 });
+  });
+  return out;
+}
+
 function placeDrop(spec, p) {
   const tgt = dropTarget(spec, p);
-  const m = S.layout.modules.find((x) => x.uid === spec.uid);
   if (!tgt) {
-    toast({ platform: 'Drop the platform on one of the green spots beside the track.', servo: 'Drop the servo into an empty circle beside points or a level crossing.', nfc: "Drop the NFC reader on one of this module's detectors.", detector: 'Drop the detector on the track.', signal: 'Drop the signal beside the track.' }[spec.kind]);
+    toast({ platform: 'Drop the platform on one of the green spots beside the track.', servo: 'Drop the servo into an empty circle beside points or a level crossing.', nfc: 'Drop the NFC reader on a detector.', detector: 'Drop the detector on the track.', signal: 'Drop the signal beside the track.', points: 'Drop it on a set of points.', junction: 'Drop it on a set of points.', xingset: 'Drop it on a level crossing.' }[spec.kind]);
     return false;
   }
   snapshot();
+  S.newMods = 0;
+  let sel = null;
   if (spec.kind === 'platform') {
     // join the station of a neighbouring platform piece, or start a new station
     const groups = platformGroups(S.track, [...S.layout.platformSegs, { piece: tgt.piece, side: tgt.side }]);
@@ -680,28 +795,49 @@ function placeDrop(spec, p) {
     }
     S.layout.platformSegs.push({ piece: tgt.piece, side: tgt.side, station });
   } else if (spec.kind === 'servo') {
+    const m = moduleFor(tgt.sp, { servos: 1 });
     m.servos.push({ piece: tgt.pc.id, spot: tgt.sp.i, invert: false });
-    if (tgt.pc.t === 'LX' && !S.layout.modules.some((x) => x.strings.flat().some((it) => it.xing === tgt.pc.id))) {
-      // the crossing's lights go on whichever string has room
-      const c = [0, 1].sort((a, b) => stringHeads(m.strings[a]) - stringHeads(m.strings[b])).find((k) => stringHeads(m.strings[k]) < LIMITS.perString);
-      if (c !== undefined) m.strings[c].push({ uid: uid('i'), xing: tgt.pc.id });
+    sel = m;
+  } else if (spec.kind === 'points') {
+    if (!tgt.free.length) { S.undo.pop(); toast('Those points already have all their servos.'); return false; }
+    sel = addServos(tgt.pc, tgt.free, moduleFor(tgt.free[0], { servos: Math.min(LIMITS.servos, tgt.free.length) }));
+  } else if (spec.kind === 'junction') {
+    const sigs = junctionSignals(tgt.pc);
+    const need = { servos: tgt.free.length, det: sigs.length, heads: sigs.length };
+    const centre = S.track.pose(tgt.near);
+    const whole = need.servos <= LIMITS.servos && need.det <= LIMITS.detectors && need.heads <= LIMITS.perString ? moduleFor(centre, need) : null;
+    sel = addServos(tgt.pc, tgt.free, whole) || whole;
+    for (const g of sigs) sel = addSignal(g.at, g.dir, { lights: g.lights, auto: true, both: false }, whole || sel).m;
+    if (!sigs.length) toast('No track joins these points yet, so only the servos were added.');
+  } else if (spec.kind === 'xingset') {
+    const pc = tgt.pc, lights = [0, 1].filter((side) => !S.layout.modules.some((x) => x.strings.flat().some((it) => it.xing === pc.id && (it.side || 0) === side)));
+    if (!tgt.free.length && !lights.length) { S.undo.pop(); toast('That crossing already has its servos and lights.'); return false; }
+    const m = moduleFor(S.track.pose(tgt.near), { servos: tgt.free.length, heads: lights.length });
+    sel = addServos(pc, tgt.free, m) || m;
+    for (const side of lights) {
+      const mm = fits(m, { heads: 1 }) ? m : moduleFor(S.track.servoSpotOf(pc, side), { heads: 1 });
+      mm.strings[leastString(mm, 1)].push({ uid: uid('i'), xing: pc.id, side });
     }
   } else if (spec.kind === 'nfc') {
-    m.nfc = tgt.d.uid;
+    const m = tgt.m;
+    if (m.nfc && m.nfc !== tgt.d.uid) { S.undo.pop(); toast(`${modId(m)} already has its NFC reader on another detector. Each module has one.`, 'warn'); return false; }
+    m.nfc = tgt.d.uid; sel = m;
   } else if (spec.kind === 'detector') {
+    const m = moduleFor(S.track.pose(tgt.near), { det: 1 });
     m.detectors.push({ uid: uid('d'), at: { id: tgt.near.id, p: tgt.near.p, s: +tgt.near.s.toFixed(2) }, auto: false });
+    sel = m;
   } else if (spec.kind === 'signal') {
-    const at = { id: tgt.near.id, p: tgt.near.p, s: +tgt.near.s.toFixed(2) };
-    const item = { uid: uid('s'), at, dir: tgt.dir, lights: 3, both: false, det: null };
-    m.strings[spec.chain].push(item);
-    attachDetector(m, item);
-    S.mode = null;
+    const { m, item } = addSignal(tgt.near, tgt.dir, spec);
+    S.modSel = m.uid; S.mode = null;
     changed(); renderAll();
+    if (S.newMods) toast(`Added ${modId(m)} for it: no module with room was close enough.`);
     openPop({ kind: 'signal', m, item, screen: S.lastPointer });
     return true;
   }
+  if (sel) S.modSel = sel.uid;
   if (spec.kind !== 'platform') S.mode = null;
   changed(); renderAll();
+  if (S.newMods) toast(`Added ${S.newMods > 1 ? `${S.newMods} modules` : 'a module'} for it: none with room was close enough. Drag the coloured box to where the module really sits.`);
   return true;
 }
 
@@ -754,6 +890,29 @@ function renderPop() {
   const row = (...els) => { const r = document.createElement('div'); r.className = 'row'; r.append(...els); box.append(r); return r; };
   const title = (t) => html(box, `<div class="pop-title">${t}</div>`);
   const edit = (fn) => { snapshot(); fn(); changed(); renderAll(); renderPop(); };
+  // "Wired to" picker: move a part to another module (or a new one) that has room for it
+  const wiredTo = (m, need, move) => {
+    const sel = document.createElement('select');
+    for (const o of S.layout.modules) {
+      const ok = o === m || fits(o, need);
+      sel.append(Object.assign(document.createElement('option'), { value: o.uid, textContent: `${modId(o)}${ok ? '' : ' (full)'}`, selected: o === m, disabled: !ok }));
+    }
+    sel.append(Object.assign(document.createElement('option'), { value: '+', textContent: 'A new module' }));
+    sel.onchange = () => {
+      snapshot();
+      let to = S.layout.modules.find((o) => o.uid === sel.value);
+      if (sel.value === '+') {
+        const names = new Set(S.layout.modules.map(modId)); let n = S.layout.modules.length + 1; while (names.has(`module-${n}`)) n++;
+        to = { uid: uid('m'), name: `module-${n}`, mac: '', x: m.x + 20, y: m.y + 20, detectors: [], nfc: null, strings: [[], []], servos: [] };
+        S.layout.modules.push(to);
+      }
+      const back = move(to);
+      S.modSel = to.uid; changed(); renderAll();
+      if (back) Object.assign(S.pop, back);
+      renderPop();
+    };
+    const f = html(document.createElement('label'), 'Wired to'); f.className = 'field'; f.append(sel); box.append(f);
+  };
   if (P.kind === 'signal') {
     const it = P.item, m = P.m;
     if (!m.strings.some((ch) => ch.includes(it))) return closePop();
@@ -771,23 +930,42 @@ function renderPop() {
       m.strings[c].splice(i, 1); m.strings[other].push(it);
     }), stringHeads(m.strings[other]) + itemHeads(it) > LIMITS.perString ? 'btn small' : 'btn small'),
     btn('Delete', () => { snapshot(); m.strings[c].splice(i, 1); const d = m.detectors.find((x) => x.uid === it.det && x.auto); if (d) { m.detectors = m.detectors.filter((x) => x !== d); if (m.nfc === d.uid) m.nfc = null; } changed(); closePop(); renderAll(); }, 'btn small red'));
-    html(box, `<div class="muted">${it.det ? 'Its detector is the bar just past it.' : '<span style="color:var(--warn)">No detector past it yet.</span>'}</div>`);
+    html(box, '<div class="muted">Detector</div>');
+    row(seg([[true, 'Automated'], [false, 'Plain signal']], !it.plain, (v) => {
+      it.plain = !v;
+      if (v) attachDetector(m, it);
+      else { const d = m.detectors.find((x) => x.uid === it.det && x.auto); if (d) { m.detectors = m.detectors.filter((x) => x !== d); if (m.nfc === d.uid) m.nfc = null; } it.det = null; }
+    }));
+    html(box, `<div class="muted">${it.plain ? 'No detector of its own: it shows what the block beyond it says, or what you set by hand.' : it.det ? (it.both ? 'Its detector is at the post.' : 'Its detector is the bar just past it.') : '<span style="color:var(--warn)">No detector past it yet.</span>'}</div>`);
+    const myDet = m.detectors.find((x) => x.uid === it.det && x.auto);
+    wiredTo(m, { heads: itemHeads(it), det: myDet ? 1 : 0 }, (to) => {
+      m.strings[c].splice(i, 1); to.strings[leastString(to, itemHeads(it))].push(it);
+      if (myDet) { m.detectors = m.detectors.filter((x) => x !== myDet); to.detectors.push(myDet); if (m.nfc === myDet.uid) { m.nfc = null; if (!to.nfc) to.nfc = myDet.uid; } }
+      return { m: to };
+    });
   } else if (P.kind === 'detector') {
     const { m, ref: d } = P;
     title(`Detector · ${esc(modId(m))}`);
     const used = m.strings.flat().some((it) => it.det === d.uid);
     html(box, `<div class="muted">${used ? 'This is the detector for a signal: deleting it leaves the signal without one.' : 'An extra detector.'}${m.nfc === d.uid ? ' The NFC reader is here.' : ''}</div>`);
-    row(...(m.nfc === d.uid ? [btn('Remove NFC reader', () => edit(() => { m.nfc = null; }))] : []),
+    wiredTo(m, { det: 1, nfc: m.nfc === d.uid ? 1 : 0 }, (to) => {
+      m.detectors = m.detectors.filter((x) => x !== d); to.detectors.push(d);
+      if (m.nfc === d.uid) { m.nfc = null; to.nfc = d.uid; }
+      for (const it of m.strings.flat()) if (it.det === d.uid) it.det = null;
+      return { m: to };
+    });
+    row(...(m.nfc === d.uid ? [btn('Remove NFC reader', () => edit(() => { m.nfc = null; }))] : !m.nfc ? [btn('Add NFC reader here', () => edit(() => { m.nfc = d.uid; }))] : []),
       btn('Delete', () => { snapshot(); m.detectors = m.detectors.filter((x) => x !== d); if (m.nfc === d.uid) m.nfc = null; for (const it of m.strings.flat()) if (it.det === d.uid) it.det = null; changed(); closePop(); renderAll(); }, 'btn small red'));
   } else if (P.kind === 'servo') {
     const { m, ref: sv } = P;
     const pc = S.track.piece(sv.piece);
     const spot = pc && S.track.servoSpotOf(pc, sv.spot || 0);
     title(`Servo · ${esc(modId(m))} → ${pc ? esc(pieceLabel(pc)) : 'piece'} #${sv.piece}${spot?.label ? ` · ${esc(spot.label)}` : ''}`);
+    wiredTo(m, { servos: 1 }, (to) => { m.servos = m.servos.filter((x) => x !== sv); to.servos.push(sv); return { m: to }; });
     row(btn(sv.invert ? 'Direction: reversed' : 'Direction: normal', () => edit(() => { sv.invert = !sv.invert; })),
       btn('Remove', () => {
         snapshot(); m.servos = m.servos.filter((x) => x !== sv);
-        if (pc?.t === 'LX' && !m.servos.some((x) => x.piece === pc.id)) m.strings = m.strings.map((ch) => ch.filter((it) => it.xing !== pc.id));
+        if (pc?.t === 'LX' && !S.layout.modules.some((o) => o.servos.some((x) => x.piece === pc.id))) for (const o of S.layout.modules) o.strings = o.strings.map((ch) => ch.filter((it) => it.xing !== pc.id));
         changed(); closePop(); renderAll();
       }, 'btn small red'));
   } else if (P.kind === 'platform') {
@@ -820,7 +998,7 @@ function renderPop() {
     const name = Object.assign(document.createElement('input'), { value: pc.name || '', placeholder: 'Road name' });
     name.onchange = () => edit(() => { pc.name = name.value.trim(); });
     const f = html(document.createElement('label'), 'Road name'); f.className = 'field'; f.append(name); box.append(f);
-    html(box, `<div class="muted">${servoOwner(pc.id) ? 'Barriers are driven by a module servo.' : 'On the Modules tab, drag a servo into its circle for the barriers. Its lights go on that module\'s signal string.'}</div>`);
+    html(box, `<div class="muted">${servoOwner(pc.id) ? 'Barriers are driven by a module servo.' : 'On the Modules tab, drag a Level crossing set onto it: a servo for each barrier and road lights on both sides.'}</div>`);
   }
   // put it next to where it was opened, inside the plan
   const stage = $('.stage').getBoundingClientRect();
@@ -864,7 +1042,7 @@ function startDrag(e, spec, srcEl) {
       renderAll();
     } else {
       // a click: arm it, then click on the plan (platforms stay armed so you can keep adding)
-      S.mode = S.mode?.kind === spec.kind && S.mode.uid === spec.uid && S.mode.chain === spec.chain ? null : spec;
+      S.mode = S.mode?.kind === spec.kind && S.mode.pkg === spec.pkg && S.mode.uid === spec.uid && S.mode.chain === spec.chain ? null : spec;
       renderAll();
     }
   };
@@ -876,10 +1054,18 @@ function startDrag(e, spec, srcEl) {
 function renderPreview() {
   const H = view.layers.handles;
   if (S.tab !== 'track') H.replaceChildren(); else renderHandles();
-  const spec = S.drag || (S.mode && ['detector', 'nfc', 'signal', 'servo'].includes(S.mode.kind) ? S.mode : null);
+  const spec = S.drag || (S.mode && ['detector', 'nfc', 'signal', 'servo', 'points', 'junction', 'xingset'].includes(S.mode.kind) ? S.mode : null);
   if (!spec || !S.hover || spec.kind === 'platform') return;
   const t = dropTarget(spec, S.hover);
   if (!t) return;
+  if (t.free) {
+    for (const sp of t.free) el('circle', { cx: sp.x, cy: sp.y, r: 3.4, fill: 'rgba(0,85,191,.35)', stroke: '#0055bf', 'stroke-width': 0.6 }, H);
+    if (spec.kind === 'junction') for (const g of junctionSignals(t.pc)) {
+      const q = S.track.pose(g.at), a = (q.h + (g.dir > 0 ? 0 : 180) - 90) * Math.PI / 180;
+      el('circle', { cx: q.x + 7 * Math.cos(a), cy: q.y + 7 * Math.sin(a), r: 2.4, fill: 'rgba(0,85,191,.35)', stroke: '#0055bf', 'stroke-width': 0.5 }, H);
+    }
+    return;
+  }
   if (spec.kind === 'servo') el('circle', { cx: t.sp.x, cy: t.sp.y, r: 3.4, fill: 'rgba(0,85,191,.35)', stroke: '#0055bf', 'stroke-width': 0.6 }, H);
   else if (spec.kind === 'nfc') el('rect', { x: t.q.x - 4, y: t.q.y - 4, width: 8, height: 8, rx: 1, fill: 'rgba(123,63,160,.25)', stroke: '#7b3fa0', 'stroke-width': 0.6, transform: `rotate(${t.q.h} ${t.q.x} ${t.q.y})` }, H);
   else {
@@ -1498,7 +1684,7 @@ function setMode(m) { S.mode = m; updateHint(); renderAll(); }
 
 function modeClick(p) {
   const m = S.mode;
-  if (['platform', 'detector', 'nfc', 'signal', 'servo'].includes(m.kind)) {
+  if (['platform', 'detector', 'nfc', 'signal', 'servo', 'points', 'junction', 'xingset'].includes(m.kind)) {
     placeDrop(m, p);
     return;
   }

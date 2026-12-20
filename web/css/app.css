@@ -147,3 +147,11 @@ input[type=range] { width: 100%; }
 .btn.aspect.on.aR { background: #d01012; color: #fff; border-color: #d01012; }
 .btn.aspect.on.aA { background: #f2a900; color: #000; border-color: #f2a900; }
 .btn.aspect.on.aG { background: #237841; color: #fff; border-color: #237841; }
+.pal-title { font-size: 12px; font-weight: 600; margin: 10px 0 5px; }
+.palette.acc .acc-btn svg { width: 48px; height: 46px; }
+.palette.acc .acc-btn { line-height: 1.2; text-align: center; min-height: 86px; justify-content: flex-start; }
+.acc-btn.on { border-color: var(--accent2); box-shadow: 0 0 0 2px rgba(0,85,191,.2); }
+.meters { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.meter { font-size: 11px; background: #f2f4f7; border-radius: 10px; padding: 2px 7px; color: var(--muted); }
+.meter b { color: var(--ink); }
+.meter.full { background: #fdeceb; }

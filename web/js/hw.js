@@ -4,8 +4,9 @@
 //   detectors: [{ uid, at, auto }]            up to 3 TCRT5000 detectors
 //   nfc: detector uid | null                   the PN5180 sits with one detector
 //   strings: [[item...], [item...]]            two daisy-chained signal strings
-//     item = { uid, at, dir, lights: 3|2, both, det }   a signal (det: its detector's uid)
-//          | { uid, xing: pieceId }                     a level crossing's lights (2 pixels)
+//     item = { uid, at, dir, lights: 3|2, both, det, plain }   a signal (det: its detector's uid;
+//                                                              plain: a signal with no detector of its own)
+//          | { uid, xing: pieceId, side: 0|1 }                 one side of a level crossing's lights (2 pixels)
 //   servos: [{ piece, spot, invert }] }        up to 2: one servo spot each on a switch or a level crossing
 //
 // Two detectors of one module within 12 studs of each other become a pair (direction + speed).
@@ -125,7 +126,7 @@ export function cableRuns(track, mod) {
     chain.forEach((h, i) => {
       const pc = track.piece(h.xing || h.at?.id);
       if (!pc) return;
-      const q = h.xing ? track.servoSpotOf(pc) : track.pose(h.at);
+      const q = h.xing ? track.servoSpotOf(pc, h.side || 0) : track.pose(h.at);
       add('signal', q, `string ${c + 1}.${i + 1}`, prev);
       prev = q;
     });
@@ -149,7 +150,7 @@ export function checks(track, layout) {
     const name = modId(m);
     if (!m.mac) out.push({ level: 'info', m, msg: `${name} isn't linked to a real module yet. With the Pi running, press the module's BOOT button.` });
     (m.strings || []).forEach((chain) => chain.forEach((h) => {
-      if (h.xing || !track.piece(h.at.id)) return;
+      if (h.xing || h.plain || !track.piece(h.at.id)) return;
       // a signal needs a detector at it or just beyond it, in each direction it faces
       for (const dir of h.both ? [h.dir, -h.dir] : [h.dir]) {
         if (!detectorAhead(track, layout, h.at, dir)) out.push({ level: 'warn', m, item: h, msg: `A signal on ${name} has no detector just past it, so it can't tell when a train has gone by. Give that module a free detector, or drop one within 16 studs beyond the signal.` });
