@@ -155,3 +155,4 @@ input[type=range] { width: 100%; }
 .meter { font-size: 11px; background: #f2f4f7; border-radius: 10px; padding: 2px 7px; color: var(--muted); }
 .meter b { color: var(--ink); }
 .meter.full { background: #fdeceb; }
+.gapbox { border: 1px solid var(--line, #dde1e6); border-radius: 8px; padding: 8px; margin: 6px 0; display: grid; gap: 6px; font-size: 12px; }

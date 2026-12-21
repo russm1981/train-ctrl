@@ -144,8 +144,9 @@ def('X90', { name: 'Crossing 90°', group: 'Specials', part: '32087 (9V) / Brick
     paths: [{ from: 0, to: 1, segs: [['L', 16]] }, { from: 2, to: 3, segs: [['L', 16]] }] }); }
 
 // Work out, for every switch path, which state selects it.
-for (const d of Object.values(lib)) {
-  if (!d.isSwitch) continue;
+for (const d of Object.values(lib)) finish(d);
+function finish(d) {
+  if (!d.isSwitch) return;
   d.pathState = d.paths.map(() => 0);
   d.conns.forEach((_, k) => {
     const at = d.paths.map((p, i) => ({ p, i })).filter(({ p }) => p.from === k || p.to === k);
@@ -155,11 +156,84 @@ for (const d of Object.values(lib)) {
   d.nStates = d.states.length;
 }
 
-export const PIECES = lib;
+// --- LEGO flexible track (88492c00) ---------------------------------------------
+// Each segment is 4 studs long and can bend a little either way; four straight ones make a 16-stud
+// straight, four bent ones an R40 curve (5.625 deg each). A run of n segments is one placed piece
+// whose type key holds the bend of every segment, e.g. "FX:0,2.5,-2.5,0".
+export const FLEX_LEN = 4;
+export const FLEX_MAX = 7.5;   // most a segment turns, degrees (an R40 curve needs 5.625)
+export const flexKey = (bends) => `FX:${bends.map((b) => +b.toFixed(2)).join(',')}`;
+const flexSeg = (b) => (Math.abs(b) < 1e-3 ? ['L', FLEX_LEN] : ['A', FLEX_LEN / (Math.abs(b) * RAD), b]);
+
+function defineFlex(t) {
+  const bends = t.slice(3).split(',').map(Number);
+  if (!bends.length || bends.some((b) => !Number.isFinite(b))) return;
+  def(t, { name: `Flexible track ×${bends.length}`, group: 'Flexible', part: `88492c00 ×${bends.length}`, bl: '88492c00', cat: 'lego', label: `Flexible ×${bends.length}`,
+    flex: bends.length, bends, conns: [[0, 0, 180]], paths: [{ from: 0, segs: bends.map(flexSeg) }] });
+}
+
+// Piece types by key. Flexible runs are made the first time they are asked for.
+export const PIECES = new Proxy(lib, {
+  get(target, k) {
+    if (typeof k === 'string' && k.startsWith('FX:') && !(k in target)) defineFlex(k);
+    return target[k];
+  },
+});
+
+// Bends for a run of flexible track from open end a to open end b ({x, y, h}, h pointing out of each),
+// or the closest it gets. Returns { n, bends, pos, ang, ok } (pos/ang: how far off the far end lands).
+export function solveFlex(a, b, { maxN = 24 } = {}) {
+  const want = { x: b.x, y: b.y, h: b.h + 180 };
+  const dist = Math.hypot(b.x - a.x, b.y - a.y);
+  const end = (bends) => walkSegs({ x: a.x, y: a.y, h: a.h }, bends.map(flexSeg), Infinity);
+  const resid = (u) => {
+    const p = end(u.map((v) => FLEX_MAX * Math.tanh(v)));
+    return [p.x - want.x, p.y - want.y, angDiff(p.h, want.h) * 0.25];
+  };
+  let best = null;
+  const n0 = Math.max(1, Math.floor(dist / FLEX_LEN));
+  for (let n = n0; n <= Math.min(maxN, n0 + 6); n++) {
+    for (const start of [0, 0.4, -0.4]) {
+      let u = Array.from({ length: n }, (_, i) => start * Math.cos((Math.PI * (i + 0.5)) / n));
+      let r = resid(u), f = r.reduce((t, v) => t + v * v, 0), lam = 1e-2;
+      for (let it = 0; it < 80 && f > 1e-6; it++) {
+        // Levenberg-Marquardt with a numeric Jacobian (3 x n)
+        const J = u.map((_, j) => { const v = u.slice(); v[j] += 1e-4; return resid(v).map((x, i) => (x - r[i]) / 1e-4); });
+        const A = u.map((_, i) => u.map((__, j) => J[i].reduce((t, _x, k) => t + J[i][k] * J[j][k], 0) + (i === j ? lam : 0)));
+        const g = u.map((_, i) => J[i].reduce((t, _x, k) => t + J[i][k] * r[k], 0));
+        const step = solveLin(A, g.map((x) => -x));
+        if (!step) break;
+        const v = u.map((x, i) => x + step[i]), rv = resid(v), fv = rv.reduce((t, x) => t + x * x, 0);
+        if (fv < f) { u = v; r = rv; f = fv; lam = Math.max(1e-6, lam / 3); } else lam *= 4;
+        if (lam > 1e6) break;
+      }
+      const bends = u.map((v) => +(FLEX_MAX * Math.tanh(v)).toFixed(2));
+      const p = end(bends), pos = Math.hypot(p.x - want.x, p.y - want.y), ang = Math.abs(angDiff(p.h, want.h));
+      const cand = { n, bends, pos, ang, ok: pos <= 0.3 && ang <= 1.5 };
+      if (!best || (cand.ok && !best.ok) || (cand.ok === best.ok && pos + ang * 0.25 < best.pos + best.ang * 0.25)) best = cand;
+      if (cand.ok) return cand;
+    }
+  }
+  return best;
+}
+
+function solveLin(A, b) {   // Gaussian elimination with partial pivoting
+  const n = b.length, M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  const x = Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) x[r] = (M[r][n] - M[r].slice(r + 1, n).reduce((t, v, i) => t + v * x[r + 1 + i], 0)) / M[r][r];
+  return x;
+}
 
 // Palette: LEGO first, then third-party pieces by kind.
 export const PALETTE = [
-  { title: 'LEGO', items: [['S16'], ['C40', true], ['C40', false], ['SW', true], ['SW', false]] },
+  { title: 'LEGO', items: [['S16'], ['C40', true], ['C40', false], ['SW', true], ['SW', false], ['FX:0']] },
   { title: 'Stations and crossings', items: [['PLATFORM'], ['LX']] },
   { title: 'Third party · straights', items: [['S8'], ['S4']] },
   { title: 'Third party · wide curves', items: [56, 72, 88, 104, 120].flatMap((r) => [[`C${r}`, true], [`C${r}`, false]]) },
@@ -169,7 +243,7 @@ export const PALETTE = [
 
 // World positions of a piece's servo spots: [{x, y, i, label}] (empty for plain track).
 export function servoSpots(pc) {
-  const d = lib[pc.t];
+  const d = PIECES[pc.t];
   return (d.servos || []).map((sv, i) => ({ ...toWorld(pc, sv.at[0], sv.at[1], 0), i, label: sv.label }));
 }
 
@@ -181,13 +255,13 @@ export function stateName(d, st) { return d.states?.[st] ?? String(st); }
 
 // Label for a placed piece, with its hand where it has one.
 export function pieceLabel(pc) {
-  const d = lib[pc.t];
+  const d = PIECES[pc.t];
   const base = d.group === 'Curves' ? `R${d.r}` : d.label || d.name;
   return d.handed || d.group === 'Curves' ? `${base} ${pc.m ? 'left' : 'right'}` : base;
 }
 
 export function bricklinkUrl(pieceId, mirrored) {
-  const p = lib[pieceId];
+  const p = PIECES[pieceId];
   const part = mirrored && p.blL ? p.blL : p.bl;
   return part ? `https://www.bricklink.com/v2/catalog/catalogitem.page?P=${part}` : null;
 }
@@ -201,25 +275,25 @@ export function toWorld(pc, x, y, h) {
 }
 
 export function worldConns(pc) {
-  return lib[pc.t].conns.map(([x, y, h], k) => ({ ...toWorld(pc, x, y, h), id: pc.id, k }));
+  return PIECES[pc.t].conns.map(([x, y, h], k) => ({ ...toWorld(pc, x, y, h), id: pc.id, k }));
 }
 
 // Pose at distance s (from path start) along path pi of a placed piece.
 export function pathPose(pc, pi, s) {
-  const p = lib[pc.t].paths[pi], c = lib[pc.t].conns[p.from];
+  const p = PIECES[pc.t].paths[pi], c = PIECES[pc.t].conns[p.from];
   const l = walkSegs({ x: c[0], y: c[1], h: c[2] + 180 }, p.segs, Math.max(0, Math.min(p.len, s)));
   return toWorld(pc, l.x, l.y, l.h);
 }
 
 export function pathPoints(pc, pi, step = 1) {
-  const len = lib[pc.t].paths[pi].len, n = Math.max(1, Math.ceil(len / step)), pts = [];
+  const len = PIECES[pc.t].paths[pi].len, n = Math.max(1, Math.ceil(len / step)), pts = [];
   for (let i = 0; i <= n; i++) pts.push(pathPose(pc, pi, (len * i) / n));
   return pts;
 }
 
 // Place piece type t (mirrored m) so that its connector k meets target connector {x,y,h}.
 export function placeAt(t, m, k, target) {
-  const [lx, ly0, lh0] = lib[t].conns[k];
+  const [lx, ly0, lh0] = PIECES[t].conns[k];
   const ly = m ? -ly0 : ly0, lh = m ? -lh0 : lh0;
   const r = norm(target.h + 180 - lh);
   const c = Math.cos(r * RAD), s = Math.sin(r * RAD);

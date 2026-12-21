@@ -227,6 +227,11 @@ export class Track {
     const bom = new Map();
     for (const pc of this.pieces) {
       const d = PIECES[pc.t];
+      if (d.flex) {   // flexible runs are bought as segments
+        if (!bom.has('FLEX')) bom.set('FLEX', { key: 'FLEX', t: 'FX:0', m: false, name: 'Flexible track segment', part: '88492c00', third: false, n: 0 });
+        bom.get('FLEX').n += d.flex;
+        continue;
+      }
       const key = d.handed ? `${pc.t}${pc.m ? 'L' : 'R'}` : pc.t;
       const name = d.handed ? `${d.name} ${pc.m ? 'left' : 'right'}` : d.name;
       if (!bom.has(key)) bom.set(key, { key, t: pc.t, m: pc.m, name, part: d.part, third: !!d.third, n: 0 });

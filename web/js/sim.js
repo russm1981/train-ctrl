@@ -77,9 +77,22 @@ export class SimWorld {
   signalsOn(id, p) {
     const out = [];
     for (const m of this.modules) for (const h of m.hw.heads) {
-      if (h.head.at.id === id && h.head.at.p === p) out.push({ s: h.head.at.s, dir: h.head.dir, aspect: m.aspectOf(h), key: `${m.id}:${h.chain}:${h.offset}` });
+      if (h.head.at.id === id && h.head.at.p === p) {
+        const key = `${m.id}:${h.chain}:${h.offset}`, a = m.aspectOf(h);
+        out.push({ s: h.head.at.s, dir: h.head.dir, aspect: a, key, redFor: this.redFor(key, a) });
+      }
     }
     return out;
+  }
+
+  // How long a head has shown red (or dark). A signal that drops to red as a train's nose reaches it
+  // (its detector is at the post) has not been passed at danger: a driver could not have stopped.
+  redFor(key, a) {
+    this.redAt ||= new Map();
+    const red = a === 'R' || a === 'X';
+    if (!red) { this.redAt.delete(key); return 0; }
+    if (!this.redAt.has(key)) this.redAt.set(key, this.time);
+    return this.time - this.redAt.get(key);
   }
 
   covered(pos) {
@@ -101,6 +114,7 @@ export class SimWorld {
     for (const t of this.trains) t.step(dt);
     this.checkCollisions();
     for (const m of this.modules) m.tick(this.time);
+    for (const m of this.modules) for (const h of m.hw.heads) this.redFor(`${m.id}:${h.chain}:${h.offset}`, m.aspectOf(h));
     if (this.bus && this.time - (this.lastHubSt || -99) > 10) {
       this.lastHubSt = this.time;
       for (const t of this.trains) this.bus.publish(`train/hub/${hubAddr(t.cfg, true)}/state`, { connected: 1, bat: Math.round(t.bat), rssi: -58 }, true);
@@ -270,7 +284,7 @@ export class SimTrain {
     if (Math.abs(s1 - s0) < 1e-9) return;
     const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
     for (const g of this.world.signalsOn(this.head.id, this.head.p)) {
-      if (g.dir === this.head.dir && g.s > lo && g.s <= hi && (g.aspect === 'R' || g.aspect === 'X')) {
+      if (g.dir === this.head.dir && g.s > lo && g.s <= hi && (g.aspect === 'R' || g.aspect === 'X') && g.redFor > 0.5) {
         this.world.emit({ type: 'spad', train: this.cfg.name, signal: g.key });
       }
     }

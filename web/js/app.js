@@ -1,5 +1,5 @@
 // train-ctrl web app: track designer, module placement, run/simulate, system.
-import { PIECES, PALETTE, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff, pieceLabel, stateName } from './pieces.js';
+import { PIECES, PALETTE, placeAt, bricklinkUrl, pathPose, pathPoints, angDiff, pieceLabel, stateName, solveFlex, flexKey, FLEX_LEN } from './pieces.js';
 import { Track, emptyLayout, platformGroups, PLATFORM_OK } from './layout.js';
 import { migrate } from './migrate.js';
 import { View, el, drawPiece, pieceIcon, ptsAttr } from './view.js';
@@ -515,7 +515,10 @@ function sideTrack(side) {
     btn('Delete', () => deleteSelected(), 'btn small red');
     if (def.isSwitch) btn(`Starts ${stateName(def, pc.st || 0)}`, () => { snapshot(); pc.st = ((pc.st || 0) + 1) % def.nStates; changed(); renderAll(); });
     side.append(row);
+    if (def.flex) html(side, `<div class="muted">${def.flex} flexible segment${def.flex > 1 ? 's' : ''} (${def.flex * FLEX_LEN} studs). Bends, degrees: ${def.bends.map((b) => b.toFixed(1)).join(', ')}.</div>`);
   } else html(side, '<div class="muted">Click a piece to select it. Click a platform to name or delete it.</div>');
+
+  sideGaps(side);
 
   const clash = S.track.allClashes();
   if (clash.size) html(side, `<div class="warnbox">${clash.size} pieces overlap (shown red). Move or delete them: real track can't do that.</div>`);
@@ -1421,6 +1424,56 @@ function refuseIfClash(ids, undoFn) {
   toast('That would overlap other track (flashed red), so it was not placed. Real track pieces can only meet at their ends, or cross at a crossing piece.', 'warn');
   setTimeout(() => renderTrack(), 1600);
   return true;
+}
+
+// ---- gaps: open ends facing each other, closed with LEGO flexible track ----------------
+const flexCache = new Map();
+function gapPairs() {
+  const open = S.track.openConns(), out = [];
+  for (let i = 0; i < open.length; i++) for (let j = i + 1; j < open.length; j++) {
+    const a = open[i], b = open[j];
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+    if (d > 64 || d < 0.3) continue;
+    const ahead = (c, x, y) => x * Math.cos(c.h * Math.PI / 180) + y * Math.sin(c.h * Math.PI / 180);
+    if (ahead(a, dx, dy) <= 0 || ahead(b, -dx, -dy) <= 0) continue;     // each must point towards the other
+    if (Math.abs(angDiff(a.h, b.h + 180)) > 70) continue;
+    const key = [a, b].map((c) => `${c.x.toFixed(2)},${c.y.toFixed(2)},${c.h.toFixed(1)}`).join('|');
+    if (!flexCache.has(key)) flexCache.set(key, solveFlex(a, b));
+    out.push({ a, b, d, fit: flexCache.get(key) });
+  }
+  return out;
+}
+
+function sideGaps(side) {
+  const gaps = gapPairs();
+  if (!gaps.length) return;
+  html(side, '<h2>Gaps</h2>');
+  for (const g of gaps) {
+    const name = (c) => esc(pieceLabel(S.track.piece(c.id)));
+    const box = html(document.createElement('div'), `<div><b>${g.d.toFixed(1)} studs</b> (${(g.d * 8).toFixed(0)} mm) between ${name(g.a)} and ${name(g.b)}.</div>`);
+    box.className = 'gapbox';
+    if (g.fit?.ok) {
+      const b = document.createElement('button'); b.className = 'btn small primary';
+      b.textContent = `Close with ${g.fit.n} flexible piece${g.fit.n > 1 ? 's' : ''}`;
+      b.onclick = () => {
+        snapshot();
+        const pc = S.track.add(flexKey(g.fit.bends), false, 0, g.a);
+        if (refuseIfClash([pc.id], () => { S.undo.pop(); S.track.remove(pc.id); })) { renderAll(); return; }
+        S.sel = { piece: pc.id }; changed(); renderAll();
+        toast(`Added ${g.fit.n} flexible track segments (LEGO 88492c00).`);
+      };
+      box.append(b);
+    } else {
+      // flexible track bends but does not stretch: say how far to move things so it can fit
+      const lo = Math.floor(g.d / FLEX_LEN) * FLEX_LEN, hi = lo + FLEX_LEN;
+      const near = Math.min(...[lo, hi].filter((x) => x > 0).map((x) => Math.abs(g.d - x)));
+      const opts = [lo, hi].filter((x) => x > 0).map((x) => `${x} studs (${Math.abs(g.d - x).toFixed(1)} ${x < g.d ? 'closer' : 'further apart'})`);
+      html(box, near < 0.5
+        ? '<div class="muted">The ends are too far out of line for flexible track to reach. Turn or move one end so they point at each other.</div>'
+        : `<div class="muted">Flexible track can't close this: it bends but doesn't stretch, and comes in ${FLEX_LEN}-stud pieces. Move one end so the gap is about ${opts.join(' or ')}. Real track has only about half a stud of play.</div>`);
+    }
+    side.append(box);
+  }
 }
 
 function addPiece(t, m) {

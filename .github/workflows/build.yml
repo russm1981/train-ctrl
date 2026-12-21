@@ -47,7 +47,7 @@ jobs:
           pio run -d firmware/bridge
 
       - name: Test track geometry and simulation
-        run: node tests/sim.test.mjs && node tests/modes.test.mjs
+        run: node tests/sim.test.mjs && node tests/modes.test.mjs && node tests/three-trains.test.mjs && node tests/flex.test.mjs
 
       - name: Check Python
         run: python -m py_compile pi/*.py

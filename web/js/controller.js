@@ -171,9 +171,27 @@ export class Controller {
     const wasBusy = site.on.size > 0;
     if (m.on) site.on.add(m.i); else site.on.delete(m.i);
     const busy = site.on.size > 0;
-    if (site.covered && this.now() - site.covered > 3 && !wasBusy) site.covered = false;   // the train has moved off it
-    if (site.covered) { if (!busy && wasBusy) site.covered = false; return; }
+    if (site.covered && this.now() - site.coveredAt > 3 && !wasBusy) { site.covered = false; site.coverSrc = null; }   // the train has moved off it
+    if (site.covered) {
+      if (!busy && wasBusy) {
+        // the placed train's tail has cleared this sensor: it has left the section behind it
+        site.covered = false;
+        if (site.coverSrc != null && this.occ[site.coverSrc] > 0) this.leave(site.coverSrc, site.coverName);
+        site.coverSrc = null;
+        this.update();
+      }
+      return;
+    }
     const nb = this.sec.neighbours[site.key];
+    if (!wasBusy && busy && site.gapOf) {
+      // the sensor went dark under a train (a gap between its cars): if that train is still over it,
+      // this is its next car, not a new arrival
+      const st = this.trainByName(site.gapOf);
+      site.gapOf = null;
+      if (st && this.bodyOver(st, site, 0)) return;
+      if (site.src != null) this.leave(site.src, site.train);   // it had gone after all
+      site.src = null;
+    }
     if (!wasBusy && busy) {
       let dir = 0;
       if (ref.which !== null) dir = ref.which === 0 ? 1 : -1;
@@ -202,10 +220,30 @@ export class Controller {
       }
       this.update();
     } else if (wasBusy && !busy) {
+      // a gap between cars, with more of the same train still to pass: wait for its tail
+      const st = site.train && this.trainByName(site.train);
+      if (st && this.bodyOver(st, site, 6)) { site.gapOf = site.train; return; }
       if (site.src != null) this.leave(site.src, site.train);
       site.src = null;
       this.update();
     }
+  }
+
+  trainByName(name) { for (const st of this.trains.values()) if (st.cfg.name === name) return st; return null; }
+
+  // Is this train's estimated body over the sensor, with more than `spare` studs of it still to pass?
+  bodyOver(st, site, spare) {
+    if (!st.pos) return false;
+    const len = trainLength(st.cfg.cars || 3);
+    const r = this.track.route({ ...st.pos, dir: -st.pos.dir }, len, this.states);
+    for (const sp of r.spans) {
+      if (sp.id !== site.center.id || sp.p !== site.center.p) continue;
+      const lo = Math.min(sp.s0, sp.s1), hi = Math.max(sp.s0, sp.s1);
+      if (site.center.s < lo || site.center.s > hi) continue;
+      const d = sp.d0 + Math.abs(site.center.s - sp.s0);   // from the head back to the sensor
+      return d > 2 && d < len - spare;
+    }
+    return false;
   }
 
   onTag(id, m) {
@@ -265,14 +303,23 @@ export class Controller {
     st.v = 0; st.fwd = 1; st.waitAt = null; st.lost = false;
     st.syncOdo = (st.odo || 0) - 150;   // placed by hand: treat as uncertain until the first sensor
     const len = trainLength(st.cfg.cars || 3);
-    const head = this.sec.sectionAt(pos.id, pos.p, pos.s);
     const back = this.track.route({ ...pos, dir: -pos.dir }, len, this.states);
-    const last = back.spans[back.spans.length - 1];
-    const tail = this.sec.sectionAt(last.id, last.p, last.s1);
-    for (const s of new Set([head, tail])) this.enter(s, null, st.cfg.name);
-    // sensors under the placed train will report it; they must not count as a new arrival
+    // every section under the train, from head to tail
+    const under = [];
+    for (const sp of back.spans) for (const s of [sp.s0, (sp.s0 + sp.s1) / 2, sp.s1]) {
+      const sec = this.sec.sectionAt(sp.id, sp.p, s);
+      if (sec != null && sec >= 0 && !under.includes(sec)) under.push(sec);
+    }
+    for (const s of under) this.enter(s, null, st.cfg.name);
+    // Sensors under the placed train will report it: that is not a new arrival. When the tail clears
+    // one, the train has left the section behind it, so that section is released then.
     for (const sp of back.spans) for (const site of this.detOn.get(`${sp.id}:${sp.p}`) || []) {
-      if (site.center.s >= Math.min(sp.s0, sp.s1) - 4.5 && site.center.s <= Math.max(sp.s0, sp.s1) + 4.5) site.covered = this.now();
+      if (site.center.s >= Math.min(sp.s0, sp.s1) - 4.5 && site.center.s <= Math.max(sp.s0, sp.s1) + 4.5) {
+        site.covered = true; site.coveredAt = this.now();   // (a time of 0 would read as false)
+        const nb = this.sec.neighbours[site.key];
+        site.coverSrc = -sp.dir > 0 ? nb.before : nb.after;   // behind the sensor, the way the train faces on this piece
+        site.coverName = st.cfg.name;
+      }
     }
     this.update();
   }
@@ -553,7 +600,7 @@ export class Controller {
   // Walk from a head in its direction. Returns the sections it protects and what is beyond.
   block(h, states = this.states) {
     const r = this.track.route({ ...h.head.at, dir: h.head.dir }, 800, states);
-    const sections = new Set(), facing = [];
+    const sections = new Set(), facing = [], switches = [];
     let crossed = false, against = false, moving = false, next = null;
     for (let si = 0; si < r.spans.length && !next; si++) {
       const sp = r.spans[si];
@@ -561,6 +608,7 @@ export class Controller {
       if (def.isSwitch) {
         const sw = this.switches.get(sp.id);
         if (sw.moving) moving = true;
+        switches.push(sp.id);
         const path = def.paths[sp.p];
         const entryK = sp.dir > 0 ? path.from : path.to;
         if (si > 0 && !def.facing[entryK] && states(sp.id) !== def.pathState[sp.p]) against = sp.id;
@@ -581,7 +629,7 @@ export class Controller {
         } else if (crossed) { next = e.h; break; }
       }
     }
-    return { sections, against, moving, next, dead: !next && r.end === 'dead', facing };
+    return { sections, against, moving, next, dead: !next && r.end === 'dead', facing, switches };
   }
 
   update() {
@@ -590,6 +638,16 @@ export class Controller {
     this.lastTick = now;
     for (const [id, sw] of this.switches) {
       if (sw.moving && now - sw.started > SERVO_TIMEOUT) { sw.moving = false; this.log(`points ${id}: servo did not confirm`, 'warn'); }
+    }
+    // a sensor left dark by a gap between cars: once the train's estimated tail is past it, the
+    // train has gone, so let go of the section behind it
+    for (const site of this.siteByKey.values()) {
+      if (!site.gapOf || site.on.size) continue;
+      const st = this.trainByName(site.gapOf);
+      if (st && this.bodyOver(st, site, -3)) continue;
+      site.gapOf = null;
+      if (site.src != null) this.leave(site.src, site.train);
+      site.src = null;
     }
     // pass 1: red/proceed
     for (const h of this.heads) {
@@ -625,13 +683,20 @@ export class Controller {
       const free = (id) => {
         const sw = this.switches.get(id);
         const sec = this.sec.sectionAt(id, 0, 1);
-        return sw && !sw.moving && !claimed.has(id) && !this.occ[sec];
+        // never move points under a train another signal has already cleared: it may be too close to stop
+        const committed = this.heads.some((o) => o !== h && !o.red && o.blk?.switches.includes(id) && this.occ[o.approach] > 0);
+        return sw && !sw.moving && !claimed.has(id) && !this.occ[sec] && !committed;
       };
       if (b.against) {
         if (free(b.against)) {
           const def = this.track.def(b.against);
           const needed = def.pathState[this.track.route({ ...h.head.at, dir: h.head.dir }, 800, this.states).spans.find((sp) => sp.id === b.against).p];
-          if (this.setSwitch(b.against, needed, `route for signal ${h.key}`)) claimed.add(b.against);
+          // only move them if this signal could then clear: otherwise two waiting trains would swing
+          // the points back and forth between them while neither can go
+          const st = (id) => (id === b.against ? needed : this.states(id));
+          const nb = this.block(h, st);
+          if (!nb.against && ![...nb.sections].some((x) => this.occ[x] > 0)
+            && this.setSwitch(b.against, needed, `route for signal ${h.key}`)) claimed.add(b.against);
         }
         claimed.add(b.against);
         continue;
