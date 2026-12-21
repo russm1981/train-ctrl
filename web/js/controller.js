@@ -601,7 +601,7 @@ export class Controller {
   block(h, states = this.states) {
     const r = this.track.route({ ...h.head.at, dir: h.head.dir }, 800, states);
     const sections = new Set(), facing = [], switches = [];
-    let crossed = false, against = false, moving = false, next = null;
+    let crossed = false, against = false, moving = false, next = null, repeat = false;
     for (let si = 0; si < r.spans.length && !next; si++) {
       const sp = r.spans[si];
       const def = this.track.def(sp.id);
@@ -619,7 +619,8 @@ export class Controller {
       for (const s of this.detOn.get(k) || []) if (s.center.s >= lo && s.center.s <= hi) evs.push({ kind: 'det', s: s.center.s, site: s });
       for (const o of this.headsOn.get(k) || []) if (o !== h && o.head.dir === sp.dir && o.head.at.s >= lo && o.head.at.s <= hi) evs.push({ kind: 'sig', s: o.head.at.s, h: o });
       evs.forEach((e) => { e.d = sp.d0 + Math.abs(e.s - sp.s0); });
-      evs.sort((a, b) => a.d - b.d);
+      // a detector at the next signal's post belongs to the block beyond that signal: signal first
+      evs.sort((a, b) => (Math.abs(a.d - b.d) > 0.25 ? a.d - b.d : (a.kind === 'sig' ? -1 : 1) - (b.kind === 'sig' ? -1 : 1)));
       for (const e of evs) {
         if (e.d < 0.01 && e.kind === 'sig') continue;   // a detector right at the post still counts
         if (e.kind === 'det') {
@@ -627,9 +628,10 @@ export class Controller {
           const nb = this.sec.neighbours[e.site.key];
           sections.add(sp.dir > 0 ? nb.after : nb.before);
         } else if (crossed) { next = e.h; break; }
+        else { next = e.h; repeat = true; break; }   // no detector before the next signal: repeat it
       }
     }
-    return { sections, against, moving, next, dead: !next && r.end === 'dead', facing, switches };
+    return { sections, against, moving, next, repeat, dead: !next && r.end === 'dead', facing, switches };
   }
 
   update() {
@@ -657,6 +659,9 @@ export class Controller {
       h.red = b.against || b.moving || h.occupied;
       h.approach = this.sec.sectionAt(h.head.at.id, h.head.at.p, h.head.at.s);
     }
+    // A signal with no detector between it and the next signal can't see that stretch itself: it
+    // repeats the next signal (red when that is red), so it stops trains one signal back, not two
+    for (let k = 0; k < 4; k++) for (const h of this.heads) if (h.blk.repeat && h.blk.next?.red) h.red = true;
     // pass 2: caution if the next signal is red or the line ends
     for (const h of this.heads) {
       let a = this.hold || h.red ? 'R' : h.blk.dead || (h.blk.next && h.blk.next.red) ? 'A' : 'G';
